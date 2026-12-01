@@ -416,3 +416,163 @@ describe('DELETE /:id (vía eliminar_delegado_asociacion_con_auditoria) — Caso
         expect(res.jsonBody.eliminado).not.toBe(true);
     });
 });
+
+describe('PATCH /:id/nombre — corregir el nombre (vía editar_nombre_delegado_asociacion_con_auditoria, migración 108)', () => {
+    const ACTUAL = { id: 'del-1', nombre: 'Juan Perez', asociacion_id: 'asoc-osorno' };
+    function editar(body, usuario) {
+        return llamar(router, { metodo: 'PATCH', url: '/del-1/nombre', body, ...(usuario ? { usuario } : {}) });
+    }
+    function filaRpc(nombre, extra = {}) {
+        return { data: { id: 'del-1', nombre, activo: true, certificado: true, created_at: '2026-03-01T12:00:00Z', asociacion_id: 'asoc-osorno', ...extra }, error: null };
+    }
+    beforeEach(() => {
+        respuestas.delegados_asociacion.maybeSingle = { data: ACTUAL, error: null };
+        respuestas.delegados_asociacion.list = { data: [{ id: 'del-1', nombre: 'Juan Perez', activo: true }], error: null };
+    });
+
+    test('edición correcta: limpia espacios, llama a la RPC con el MISMO id y la clave normalizada', async () => {
+        supabase.rpc.mockResolvedValue(filaRpc('Juan Pérez González'));
+        const res = await editar({ nombre: '  Juan   Pérez  González ' });
+        expect(res.statusCode).toBe(200);
+        expect(supabase.rpc).toHaveBeenCalledTimes(1);
+        expect(supabase.rpc).toHaveBeenCalledWith('editar_nombre_delegado_asociacion_con_auditoria', {
+            p_delegado_id: 'del-1',
+            p_nombre: 'Juan Pérez González',
+            p_nombre_normalizado: 'juan pérez gonzález',
+            p_administrador_id: 'admin-1'
+        });
+        expect(res.jsonBody).toEqual({
+            ok: true,
+            nombre_anterior: 'Juan Perez',
+            delegado: { id: 'del-1', nombre: 'Juan Pérez González', estado: 'activo', certificado: true, created_at: '2026-03-01T12:00:00Z' },
+            posibles_duplicados: []
+        });
+    });
+
+    test('solo se envía el nombre: asociación/estado/certificación del body se ignoran', async () => {
+        supabase.rpc.mockResolvedValue(filaRpc('Juan Pérez'));
+        await editar({ nombre: 'Juan Pérez', asociacion_id: 'otra', activo: false, certificado: false });
+        const params = supabase.rpc.mock.calls[0][1];
+        expect(Object.keys(params).sort()).toEqual(['p_administrador_id', 'p_delegado_id', 'p_nombre', 'p_nombre_normalizado']);
+    });
+
+    test('la identidad del administrador sale de la sesión, nunca del body', async () => {
+        supabase.rpc.mockResolvedValue(filaRpc('Juan Pérez'));
+        await editar(
+            { nombre: 'Juan Pérez', administrador_id: 'admin-falso', p_administrador_id: 'admin-falso', actor_id: 'admin-falso' },
+            { id: 'admin-sesion', rol_evaluacion: null }
+        );
+        expect(supabase.rpc.mock.calls[0][1].p_administrador_id).toBe('admin-sesion');
+    });
+
+    test.each([
+        ['vacío', ''],
+        ['solo espacios', '   '],
+        ['ausente', undefined],
+        ['con dígitos', 'Juan 123'],
+        ['con HTML', '<script>x</script>']
+    ])('nombre %s -> 400 NOMBRE_INVALIDO, nunca llama a la RPC', async (_n, nombre) => {
+        const res = await editar({ nombre });
+        expect(res.statusCode).toBe(400);
+        expect(res.jsonBody.code).toBe('NOMBRE_INVALIDO');
+        expect(supabase.rpc).not.toHaveBeenCalled();
+    });
+
+    test('tildes, diéresis, ñ y apóstrofo se aceptan', async () => {
+        supabase.rpc.mockResolvedValue(filaRpc("José Agüero O'Ñuñez"));
+        const res = await editar({ nombre: "José Agüero O'Ñuñez" });
+        expect(res.statusCode).toBe(200);
+        expect(supabase.rpc.mock.calls[0][1].p_nombre).toBe("José Agüero O'Ñuñez");
+    });
+
+    test('sin cambios -> 400 SIN_CAMBIOS, nunca llama a la RPC', async () => {
+        const res = await editar({ nombre: ' Juan  Perez ' });
+        expect(res.statusCode).toBe(400);
+        expect(res.jsonBody.code).toBe('SIN_CAMBIOS');
+        expect(supabase.rpc).not.toHaveBeenCalled();
+    });
+
+    test('delegado inexistente -> 404', async () => {
+        respuestas.delegados_asociacion.maybeSingle = { data: null, error: null };
+        const res = await editar({ nombre: 'Otro Nombre' });
+        expect(res.statusCode).toBe(404);
+        expect(supabase.rpc).not.toHaveBeenCalled();
+    });
+
+    test('nombre IDÉNTICO a otro delegado de la asociación -> 409 DUPLICADO (aunque se confirme), nunca fusiona', async () => {
+        respuestas.delegados_asociacion.list = { data: [
+            { id: 'del-1', nombre: 'Juan Perez', activo: true },
+            { id: 'del-2', nombre: 'Ana Soto', activo: false }
+        ], error: null };
+        const res = await editar({ nombre: 'ANA SOTO', confirmar_posible_duplicado: true });
+        expect(res.statusCode).toBe(409);
+        expect(res.jsonBody.code).toBe('DUPLICADO');
+        expect(res.jsonBody.posibles_duplicados).toEqual([{ id: 'del-2', nombre: 'Ana Soto', estado: 'suspendido', motivo: 'IDENTICO' }]);
+        expect(supabase.rpc).not.toHaveBeenCalled();
+    });
+
+    test('posible duplicado (nombre contenido en otro) -> 409 POSIBLE_DUPLICADO con la lista; no guarda', async () => {
+        respuestas.delegados_asociacion.list = { data: [
+            { id: 'del-1', nombre: 'Juan Perez', activo: true },
+            { id: 'del-3', nombre: 'Juan Pérez Soto', activo: true }
+        ], error: null };
+        const res = await editar({ nombre: 'Juan Pérez' });
+        expect(res.statusCode).toBe(409);
+        expect(res.jsonBody.code).toBe('POSIBLE_DUPLICADO');
+        expect(res.jsonBody.posibles_duplicados).toEqual([{ id: 'del-3', nombre: 'Juan Pérez Soto', estado: 'activo', motivo: 'NOMBRE_CONTENIDO' }]);
+        expect(supabase.rpc).not.toHaveBeenCalled();
+    });
+
+    test('posible duplicado confirmado por el administrador -> guarda y devuelve la advertencia', async () => {
+        respuestas.delegados_asociacion.list = { data: [
+            { id: 'del-1', nombre: 'Juan Perez', activo: true },
+            { id: 'del-3', nombre: 'Juan Pérez Soto', activo: true }
+        ], error: null };
+        supabase.rpc.mockResolvedValue(filaRpc('Juan Pérez'));
+        const res = await editar({ nombre: 'Juan Pérez', confirmar_posible_duplicado: true });
+        expect(res.statusCode).toBe(200);
+        expect(res.jsonBody.posibles_duplicados).toHaveLength(1);
+        expect(supabase.rpc).toHaveBeenCalledTimes(1);
+    });
+
+    test('el propio registro nunca cuenta como duplicado (cambio solo de tildes/mayúsculas)', async () => {
+        supabase.rpc.mockResolvedValue(filaRpc('Juan Pérez'));
+        const res = await editar({ nombre: 'Juan Pérez' });
+        expect(res.statusCode).toBe(200);
+        expect(res.jsonBody.posibles_duplicados).toEqual([]);
+    });
+
+    test('carrera: la RPC devuelve 23505 -> 409 DUPLICADO', async () => {
+        supabase.rpc.mockResolvedValue({ data: null, error: { code: '23505', message: 'duplicate key value violates unique constraint' } });
+        const res = await editar({ nombre: 'Juan Pérez González' });
+        expect(res.statusCode).toBe(409);
+        expect(res.jsonBody.code).toBe('DUPLICADO');
+    });
+
+    test.each([
+        ['DELEGADO_NO_ENCONTRADO', 404],
+        ['NOMBRE_SIN_CAMBIOS', 400],
+        ['NOMBRE_DELEGADO_INVALIDO', 400],
+        ['ADMINISTRADOR_NO_VALIDO', 403]
+    ])('error %s de la RPC -> %i', async (msg, status) => {
+        supabase.rpc.mockResolvedValue({ data: null, error: { message: msg } });
+        const res = await editar({ nombre: 'Juan Pérez González' });
+        expect(res.statusCode).toBe(status);
+    });
+
+    test('fallo de auditoría dentro de la transacción -> la ruta NUNCA reporta éxito', async () => {
+        supabase.rpc.mockResolvedValue({ data: null, error: { message: 'FALLO_SIMULADO_AUDITORIA' } });
+        const res = await editar({ nombre: 'Juan Pérez González' });
+        expect(res.statusCode).toBe(500);
+        expect(res.jsonBody.ok).not.toBe(true);
+    });
+
+    test.each(['director', 'analista', 'comision_tecnica', 'monitor', 'jefe_area', 'capacitador'])(
+        'rol_evaluacion=%s -> 403, nunca lee ni escribe', async (rol) => {
+            const res = await editar({ nombre: 'Juan Pérez' }, { id: 'x', rol_evaluacion: rol });
+            expect(res.statusCode).toBe(403);
+            expect(supabase.from).not.toHaveBeenCalled();
+            expect(supabase.rpc).not.toHaveBeenCalled();
+        }
+    );
+});

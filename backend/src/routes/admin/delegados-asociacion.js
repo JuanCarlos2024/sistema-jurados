@@ -35,7 +35,7 @@ const express = require('express');
 const router = express.Router();
 const supabase = require('../../config/supabase');
 const { soloRolEvaluacion } = require('../../middleware/auth');
-const { claveExactaNombre } = require('../../services/delegadosAsociacion');
+const { claveExactaNombre, validarNombreDelegado, buscarPosiblesDuplicados } = require('../../services/delegadosAsociacion');
 
 // Allowlist: solo administrador pleno (rol_evaluacion === null).
 router.use(soloRolEvaluacion());
@@ -215,6 +215,106 @@ router.post('/', async (req, res) => {
 
     res.status(201).json({
         delegado: { id: nuevo.id, nombre: nuevo.nombre, estado: 'activo', certificado: nuevo.certificado, created_at: nuevo.created_at }
+    });
+});
+
+// ─── PATCH /:id/nombre — corregir el nombre (migración 108) ──────────────
+// Edita el MISMO registro (mismo id): nunca elimina ni recrea al delegado,
+// nunca toca asociación, estado, certificación ni fecha de registro, ni
+// selecciones de rodeo (referencian por id). Solo las cartillas en BORRADOR
+// de este mismo delegado (por id) que nunca fueron enviadas oficialmente
+// reciben el nombre corregido; las enviadas/oficiales/reabiertas y sus
+// versiones históricas conservan su copia. Todo (delegado, borradores y
+// auditoría) ocurre en una sola transacción dentro de la RPC. La identidad
+// del administrador sale de req.usuario (JWT firmado), nunca del body.
+//
+// Duplicados: un nombre IDÉNTICO a otro delegado de la misma asociación se
+// rechaza (la UNIQUE de la 062 lo impediría igual). Un nombre PARECIDO
+// (variante de tildes/mayúsculas o nombre contenido en otro) devuelve 409
+// POSIBLE_DUPLICADO con la lista para revisión; el administrador puede
+// confirmar y guardar igualmente (`confirmar_posible_duplicado: true`).
+// Nunca se fusionan registros.
+router.patch('/:id/nombre', async (req, res) => {
+    const validacion = validarNombreDelegado(req.body?.nombre);
+    if (!validacion.ok) return res.status(400).json({ error: validacion.error, code: 'NOMBRE_INVALIDO' });
+    const nombre = validacion.nombre;
+    const confirmarPosibleDuplicado = req.body?.confirmar_posible_duplicado === true;
+
+    const { data: actual, error: errActual } = await supabase
+        .from('delegados_asociacion')
+        .select('id, nombre, asociacion_id')
+        .eq('id', req.params.id)
+        .maybeSingle();
+    if (errActual) return res.status(500).json({ error: errActual.message });
+    if (!actual) return res.status(404).json({ error: 'Delegado no encontrado.' });
+
+    if (actual.nombre === nombre) {
+        return res.status(400).json({ error: 'El nombre ingresado es igual al actual; no hay cambios que guardar.', code: 'SIN_CAMBIOS' });
+    }
+
+    const { data: mismaAsociacion, error: errOtros } = await supabase
+        .from('delegados_asociacion')
+        .select('id, nombre, activo')
+        .eq('asociacion_id', actual.asociacion_id);
+    if (errOtros) return res.status(500).json({ error: errOtros.message });
+
+    const otros = (mismaAsociacion || []).filter(d => d.id !== actual.id);
+    const posibles = buscarPosiblesDuplicados(nombre, otros).map(d => ({
+        id: d.id, nombre: d.nombre, estado: d.activo ? 'activo' : 'suspendido', motivo: d.motivo
+    }));
+
+    if (posibles.some(d => d.motivo === 'IDENTICO')) {
+        return res.status(409).json({
+            error: 'Ya existe otro delegado con ese nombre en esta asociación. No se guardó el cambio; los registros no se fusionan automáticamente.',
+            code: 'DUPLICADO',
+            posibles_duplicados: posibles
+        });
+    }
+    if (posibles.length > 0 && !confirmarPosibleDuplicado) {
+        return res.status(409).json({
+            error: 'Existen delegados con un nombre parecido en esta asociación. Revise si se trata de la misma persona antes de guardar.',
+            code: 'POSIBLE_DUPLICADO',
+            posibles_duplicados: posibles
+        });
+    }
+
+    const { data, error } = await supabase.rpc('editar_nombre_delegado_asociacion_con_auditoria', {
+        p_delegado_id: actual.id,
+        p_nombre: nombre,
+        p_nombre_normalizado: claveExactaNombre(nombre),
+        p_administrador_id: req.usuario.id
+    });
+
+    if (error) {
+        if (error.message?.includes('DELEGADO_NO_ENCONTRADO')) return res.status(404).json({ error: 'Delegado no encontrado.' });
+        if (error.message?.includes('NOMBRE_SIN_CAMBIOS')) {
+            return res.status(400).json({ error: 'El nombre ingresado es igual al actual; no hay cambios que guardar.', code: 'SIN_CAMBIOS' });
+        }
+        if (error.message?.includes('ADMINISTRADOR_NO_VALIDO')) {
+            return res.status(403).json({ error: 'La sesión no corresponde a un administrador válido.', code: 'ADMINISTRADOR_NO_VALIDO' });
+        }
+        if (error.message?.includes('NOMBRE_DELEGADO_INVALIDO')) {
+            return res.status(400).json({ error: 'El nombre completo es obligatorio y no puede contener solo espacios.', code: 'NOMBRE_INVALIDO' });
+        }
+        // Red de seguridad ante una carrera: la UNIQUE de la 062 rechaza el
+        // cambio completo (ni nombre nuevo ni auditoría).
+        if (error.code === '23505') {
+            return res.status(409).json({ error: 'Ya existe otro delegado con ese nombre en esta asociación. No se guardó el cambio.', code: 'DUPLICADO' });
+        }
+        return res.status(500).json({ error: error.message });
+    }
+
+    res.json({
+        ok: true,
+        nombre_anterior: actual.nombre,
+        delegado: {
+            id: data.id,
+            nombre: data.nombre,
+            estado: data.activo ? 'activo' : 'suspendido',
+            certificado: data.certificado,
+            created_at: data.created_at
+        },
+        posibles_duplicados: posibles
     });
 });
 

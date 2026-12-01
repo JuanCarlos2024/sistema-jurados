@@ -271,6 +271,7 @@ function renderTablaNomina(delegados) {
                 <td>${fmtFechaSimple(d.created_at)}</td>
                 <td>
                     <div class="flex gap-8">
+                        <button class="btn btn-pequeño btn-primario" title="Editar nombre" onclick="abrirModalEditar('${d.id}')">✎ Editar</button>
                         ${d.estado === 'activo'
                             ? `<button class="btn btn-pequeño" style="background:#f5eef8;color:#6c3483;border:1px solid #d7bde2;" onclick="suspenderDelegado('${d.id}')">Suspender</button>`
                             : `<button class="btn btn-pequeño btn-success" onclick="reactivarDelegado('${d.id}')">Reactivar</button>`}
@@ -351,6 +352,110 @@ async function guardarNuevoDelegado(e) {
 
 function cerrarModal() {
     document.getElementById('modal-overlay').classList.add('oculto');
+}
+
+// ─── Editar nombre (migración 108) ─────────────────────────────────────
+// Solo el nombre es editable. Asociación, estado y certificación se
+// muestran como referencia y no se envían. La validación definitiva (y la
+// detección de duplicados) la hace el backend; aquí solo se limpia y se
+// evita enviar vacíos o sin cambios.
+function limpiarNombreUI(v) {
+    return (v || '').normalize('NFC').replace(/\s+/g, ' ').trim();
+}
+
+function abrirModalEditar(id) {
+    const d = _delegadosMap[id];
+    if (!d) return;
+    document.getElementById('modal-titulo').textContent = 'Editar delegado';
+    document.getElementById('modal-contenido').innerHTML = `
+    <form id="form-editar-delegado" onsubmit="guardarEdicionDelegado(event, '${d.id}')">
+        <div class="form-grupo">
+            <label class="form-label">Nombre completo del delegado <span class="req">*</span></label>
+            <input type="text" name="nombre" class="form-control" required maxlength="120"
+                   value="${sanitizar(d.nombre)}" oninput="reiniciarAdvertenciaDuplicado()">
+            <div class="form-hint">Se eliminan automáticamente los espacios innecesarios. Se permiten tildes, diéresis, ñ, guiones, puntos y apóstrofos.</div>
+        </div>
+        <div class="form-grupo">
+            <label class="form-label">Datos de referencia (no editables)</label>
+            <div style="font-size:13px; line-height:1.8;">
+                <div><strong>Asociación:</strong> ${sanitizar(asociacionActual.nombre)}</div>
+                <div><strong>Estado:</strong> ${d.estado === 'activo' ? '<span class="badge badge-activo">Activo</span>' : '<span class="badge badge-suspendido">Suspendido</span>'}</div>
+                <div><strong>Certificación:</strong> ${d.certificado ? '<span class="badge badge-certificado">Certificado</span>' : '<span class="badge badge-pendiente-cert">Pendiente de certificación</span>'}</div>
+            </div>
+        </div>
+        <div id="editar-advertencia"></div>
+        <input type="hidden" name="confirmar_posible_duplicado" value="">
+        <div class="form-acciones">
+            <button type="button" class="btn btn-secundario" onclick="cerrarModal()">Cancelar</button>
+            <button type="submit" class="btn btn-primario" id="btn-guardar-edicion">Guardar cambios</button>
+        </div>
+    </form>`;
+    document.getElementById('modal-overlay').classList.remove('oculto');
+    const input = document.querySelector('#form-editar-delegado input[name=nombre]');
+    input.focus();
+    input.select();
+}
+
+// Si el administrador cambia el nombre después de ver una advertencia de
+// posible duplicado, la confirmación previa deja de valer.
+function reiniciarAdvertenciaDuplicado() {
+    const form = document.getElementById('form-editar-delegado');
+    if (!form || !form.confirmar_posible_duplicado.value) return;
+    form.confirmar_posible_duplicado.value = '';
+    document.getElementById('editar-advertencia').innerHTML = '';
+    document.getElementById('btn-guardar-edicion').textContent = 'Guardar cambios';
+}
+
+function htmlListaDuplicados(lista) {
+    const motivos = { IDENTICO: 'mismo nombre', VARIANTE: 'difiere solo en tildes, mayúsculas o puntuación', NOMBRE_CONTENIDO: 'un nombre contiene al otro' };
+    return `<ul style="margin:6px 0 0 18px;">${(lista || []).map(p =>
+        `<li><strong>${sanitizar(p.nombre)}</strong> (${p.estado === 'activo' ? 'activo' : 'suspendido'} — ${motivos[p.motivo] || 'nombre parecido'})</li>`
+    ).join('')}</ul>`;
+}
+
+async function guardarEdicionDelegado(e, id) {
+    e.preventDefault();
+    const d = _delegadosMap[id];
+    const form = e.target;
+    const btn = document.getElementById('btn-guardar-edicion');
+    const caja = document.getElementById('editar-advertencia');
+    const nombre = limpiarNombreUI(form.nombre.value);
+    form.nombre.value = nombre;
+
+    if (!nombre) {
+        caja.innerHTML = '<div class="alerta alerta-error">El nombre completo es obligatorio y no puede contener solo espacios.</div>';
+        return;
+    }
+    if (d && nombre === d.nombre) {
+        caja.innerHTML = '<div class="alerta alerta-info">El nombre no cambió; no hay nada que guardar.</div>';
+        return;
+    }
+
+    btn.disabled = true;
+    try {
+        const res = await api.patch('/admin/delegados-asociacion/' + id + '/nombre', {
+            nombre,
+            confirmar_posible_duplicado: form.confirmar_posible_duplicado.value === 'si'
+        });
+        cerrarModal();
+        // mostrarToast usa innerHTML: los nombres siempre se sanitizan.
+        mostrarToast(`Nombre actualizado: "${sanitizar(res.nombre_anterior)}" → "${sanitizar(res.delegado.nombre)}"`, 'success', 5000);
+        await cargarNomina();
+    } catch (err) {
+        const code = err?.data?.code;
+        if (code === 'POSIBLE_DUPLICADO') {
+            caja.innerHTML = `<div class="alerta alerta-advertencia">${sanitizar(err.message)}${htmlListaDuplicados(err.data.posibles_duplicados)}
+                <div style="margin-top:6px;">Si corresponde a otra persona, puede guardar de todas formas. Los registros no se fusionan.</div></div>`;
+            form.confirmar_posible_duplicado.value = 'si';
+            btn.textContent = 'Guardar de todas formas';
+        } else if (code === 'DUPLICADO') {
+            caja.innerHTML = `<div class="alerta alerta-error">${sanitizar(err.message)}${htmlListaDuplicados(err.data.posibles_duplicados)}</div>`;
+        } else {
+            caja.innerHTML = `<div class="alerta alerta-error">${sanitizar(err?.message || 'No se pudo guardar el cambio.')}</div>`;
+        }
+    } finally {
+        btn.disabled = false;
+    }
 }
 
 // ─── Suspender / Reactivar ─────────────────────────────────────────────
