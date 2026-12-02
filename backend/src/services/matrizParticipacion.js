@@ -32,9 +32,23 @@
 // tipo_persona) para no recorrer el grupo completo por cada fila.
 // ═════════════════════════════════════════════════════════════════════════
 const supabase = require('../config/supabase');
+// PERÍODOS AMPLIOS (incidente 2026-12-02): `.in()` por lotes y paginación
+// completa con verificación de total — ver services/consultaPorLotes.js y
+// la misma nota en evaluacionDesempenoJurados.js. Mismas consultas, filtros
+// y columnas que antes; todo o nada (nunca resultados parciales).
+const { seleccionarPorLotes, seleccionarPaginado } = require('./consultaPorLotes');
 
+async function conPrefijo(prefijo, promesa) {
+    try { return await promesa; } catch (e) { throw new Error(prefijo + ': ' + e.message); }
+}
+
+// Redondeo a 2 decimales INDEPENDIENTE del orden de suma (incidente
+// 2026-12-02): ver round1 en evaluacionDesempenoJurados.js — toPrecision(12)
+// elimina el ruido de punto flotante (~1e-15) que hacía que un promedio
+// exacto de, p. ej., 5.945 se mostrara 5.94 o 5.95 según el orden en que la
+// base devolviera las filas. Misma regla de redondeo (Math.round).
 function round2(n) {
-    return Math.round(n * 100) / 100;
+    return Math.round(Number((n * 100).toPrecision(12))) / 100;
 }
 
 // ─── Período (idéntico al que ya usaban ambos endpoints) ────────────────────
@@ -50,24 +64,32 @@ function calcularPeriodo({ año, mes, desde, hasta }) {
 
 // ─── Consultas batch (4 en total, nunca N+1) ─────────────────────────────────
 async function obtenerDatosBase({ inicio, fin, tipo, incluirRut }) {
-    let qAsigs = supabase
-        .from('asignaciones')
-        .select('id, usuario_pagado_id, tipo_persona, categoria_aplicada, estado_designacion, rodeos!inner(id, fecha, club, asociacion, tipo_rodeo_nombre)')
-        .eq('estado', 'activo')
-        .gte('rodeos.fecha', inicio)
-        .lte('rodeos.fecha', fin);
-    if (tipo) qAsigs = qAsigs.eq('tipo_persona', tipo);
-    const { data: asigs, error: errAsigs } = await qAsigs;
-    if (errAsigs) throw new Error('asignaciones: ' + errAsigs.message);
+    const asigs = await conPrefijo('asignaciones', seleccionarPaginado({
+        construirConsulta: (opc) => {
+            let q = supabase
+                .from('asignaciones')
+                .select('id, usuario_pagado_id, tipo_persona, categoria_aplicada, estado_designacion, rodeos!inner(id, fecha, club, asociacion, tipo_rodeo_nombre)', opc)
+                .eq('estado', 'activo')
+                .gte('rodeos.fecha', inicio)
+                .lte('rodeos.fecha', fin);
+            if (tipo) q = q.eq('tipo_persona', tipo);
+            return q;
+        },
+        ordenarPor: 'id'
+    }));
     const todasAsigs = (asigs || []).filter(a => a.estado_designacion !== 'rechazado');
 
     const camposUsuario = incluirRut
         ? 'id, nombre_completo, rut, categoria, tipo_persona'
         : 'id, nombre_completo, categoria, tipo_persona';
-    let qUsuarios = supabase.from('usuarios_pagados').select(camposUsuario).eq('activo', true);
-    if (tipo) qUsuarios = qUsuarios.eq('tipo_persona', tipo);
-    const { data: usuarios, error: errUsuarios } = await qUsuarios;
-    if (errUsuarios) throw new Error('usuarios_pagados: ' + errUsuarios.message);
+    const usuarios = await conPrefijo('usuarios_pagados', seleccionarPaginado({
+        construirConsulta: (opc) => {
+            let q = supabase.from('usuarios_pagados').select(camposUsuario, opc).eq('activo', true);
+            if (tipo) q = q.eq('tipo_persona', tipo);
+            return q;
+        },
+        ordenarPor: 'id'
+    }));
 
     // Cambio de función (migración 100): con filtro de tipo, quien participó
     // con ESA función en el período pero hoy tiene la otra también se carga
@@ -76,40 +98,41 @@ async function obtenerDatosBase({ inicio, fin, tipo, incluirRut }) {
     const faltantes = [...new Set(todasAsigs.map(a => a.usuario_pagado_id).filter(id => id && !idsCargados.has(id)))];
     let otrosUsuarios = [];
     if (tipo && faltantes.length > 0) {
-        const { data: otros, error: errOtros } = await supabase
-            .from('usuarios_pagados').select(camposUsuario).in('id', faltantes).eq('activo', true);
-        if (errOtros) throw new Error('usuarios_pagados (cambio de función): ' + errOtros.message);
+        const otros = await conPrefijo('usuarios_pagados (cambio de función)', seleccionarPorLotes({
+            construirConsulta: (opc) => supabase.from('usuarios_pagados').select(camposUsuario, opc).eq('activo', true),
+            columna: 'id', ids: faltantes, ordenarPor: 'id'
+        }));
         otrosUsuarios = (otros || []).filter(u => !idsCargados.has(u.id));
     }
 
+    // notas_rodeo.asignacion_id es UNIQUE en BD: el orden de lectura nunca
+    // cambia qué nota queda en el mapa.
     const asigIds = todasAsigs.map(a => a.id);
     const notasCasosMap = {};
-    if (asigIds.length > 0) {
-        const { data: notas, error: errNotas } = await supabase
+    const notas = await conPrefijo('notas_rodeo', seleccionarPorLotes({
+        construirConsulta: (opc) => supabase
             .from('notas_rodeo')
-            .select('asignacion_id, nota')
-            .in('asignacion_id', asigIds);
-        if (errNotas) throw new Error('notas_rodeo: ' + errNotas.message);
-        (notas || []).forEach(n => { notasCasosMap[n.asignacion_id] = parseFloat(n.nota); });
-    }
+            .select('asignacion_id, nota', opc),
+        columna: 'asignacion_id', ids: asigIds, ordenarPor: 'id'
+    }));
+    notas.forEach(n => { notasCasosMap[n.asignacion_id] = parseFloat(n.nota); });
 
     // rodeo_notas_secundarias — 1 fila por rodeo (rodeo_id UNIQUE), lookup
     // por clave (no JOIN relacional): imposible que duplique asignaciones.
     const rodeoIds = [...new Set(todasAsigs.map(a => a.rodeos?.id).filter(Boolean))];
     const notasSecMap = {};
-    if (rodeoIds.length > 0) {
-        const { data: notasSec, error: errSec } = await supabase
+    const notasSec = await conPrefijo('rodeo_notas_secundarias', seleccionarPorLotes({
+        construirConsulta: (opc) => supabase
             .from('rodeo_notas_secundarias')
-            .select('rodeo_id, nota_comision, nota_delegado')
-            .in('rodeo_id', rodeoIds);
-        if (errSec) throw new Error('rodeo_notas_secundarias: ' + errSec.message);
-        (notasSec || []).forEach(n => {
-            notasSecMap[n.rodeo_id] = {
-                nota_comision: n.nota_comision !== null && n.nota_comision !== undefined ? parseFloat(n.nota_comision) : null,
-                nota_delegado: n.nota_delegado !== null && n.nota_delegado !== undefined ? parseFloat(n.nota_delegado) : null
-            };
-        });
-    }
+            .select('rodeo_id, nota_comision, nota_delegado', opc),
+        columna: 'rodeo_id', ids: rodeoIds, ordenarPor: 'id'
+    }));
+    notasSec.forEach(n => {
+        notasSecMap[n.rodeo_id] = {
+            nota_comision: n.nota_comision !== null && n.nota_comision !== undefined ? parseFloat(n.nota_comision) : null,
+            nota_delegado: n.nota_delegado !== null && n.nota_delegado !== undefined ? parseFloat(n.nota_delegado) : null
+        };
+    });
 
     const usuariosMap = {};
     (usuarios || []).forEach(u => { usuariosMap[u.id] = u; });

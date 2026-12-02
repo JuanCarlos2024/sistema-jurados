@@ -47,11 +47,36 @@
 // promedios por categoría, para que "% alterado por categoría" y "Promedio
 // categoría (AD)" sean el mismo valor para TODOS los jurados de esa
 // categoría en el período, sin importar qué filas queden visibles.
+//
+// PERÍODOS AMPLIOS (incidente 2026-12-02): las consultas filtradas por
+// listas de IDs del período (rodeo_id / asignacion_id / usuario_pagado_id)
+// se hacen por lotes (services/consultaPorLotes.js) — con ~400 UUIDs en un
+// solo `.in()` las cabeceras de la respuesta de PostgREST superaban los
+// 16 KB de Node (UND_ERR_HEADERS_OVERFLOW → HTTP 500). Las consultas cuyo
+// volumen crece con el período (jurados, asignaciones) se paginan completas
+// con verificación de total, para no quedar truncadas en el max_rows=1000
+// de la API. Mismas consultas, filtros y columnas que antes; todo o nada.
 // ═════════════════════════════════════════════════════════════════════════
 const supabase = require('../config/supabase');
+const { seleccionarPorLotes, seleccionarPaginado } = require('./consultaPorLotes');
 
+// Conserva el prefijo funcional de cada consulta en el mensaje de error
+// (mismo formato que antes: "evaluaciones: <detalle>").
+async function conPrefijo(prefijo, promesa) {
+    try { return await promesa; } catch (e) { throw new Error(prefijo + ': ' + e.message); }
+}
+
+// Redondeo a 1 decimal INDEPENDIENTE del orden en que se sumaron los valores
+// (incidente 2026-12-02): una suma de punto flotante varía en el último bit
+// según el orden de lectura (30.9/6 puede dar 5.149999… o 5.15), y sin esta
+// normalización un promedio exacto de 5.15 se mostraba 5.1 o 5.2 según el
+// orden en que la base devolviera las filas. toPrecision(12) elimina ese
+// ruido (~1e-15) sin afectar ningún valor real (las notas tienen ≤2
+// decimales: un promedio real nunca está a menos de ~1e-6 de un límite de
+// redondeo). Resultado = redondeo exacto del valor matemático, igual que
+// round() de Postgres para valores positivos. Misma regla de redondeo.
 function round1(n) {
-    return n === null || n === undefined ? null : Math.round(n * 10) / 10;
+    return n === null || n === undefined ? null : Math.round(Number((n * 10).toPrecision(12))) / 10;
 }
 function promedio(arr) {
     return arr.length > 0 ? arr.reduce((s, n) => s + n, 0) / arr.length : null;
@@ -68,21 +93,25 @@ function calcularPeriodo({ desde, hasta }) {
 
 // ─── Datos base: todo en consultas batch (nunca N+1). ──────────────────────
 async function obtenerDatosBase({ desde, hasta }) {
-    const { data: jurados, error: errJurados } = await supabase
-        .from('usuarios_pagados')
-        .select('id, nombre_completo, categoria')
-        .eq('activo', true)
-        .eq('tipo_persona', 'jurado');
-    if (errJurados) throw new Error('usuarios_pagados: ' + errJurados.message);
+    const jurados = await conPrefijo('usuarios_pagados', seleccionarPaginado({
+        construirConsulta: (opc) => supabase
+            .from('usuarios_pagados')
+            .select('id, nombre_completo, categoria', opc)
+            .eq('activo', true)
+            .eq('tipo_persona', 'jurado'),
+        ordenarPor: 'id'
+    }));
 
-    const { data: asigs, error: errAsigs } = await supabase
-        .from('asignaciones')
-        .select('id, usuario_pagado_id, estado_designacion, categoria_aplicada, rodeos!inner(id, fecha)')
-        .eq('estado', 'activo')
-        .eq('tipo_persona', 'jurado')
-        .gte('rodeos.fecha', desde)
-        .lte('rodeos.fecha', hasta);
-    if (errAsigs) throw new Error('asignaciones: ' + errAsigs.message);
+    const asigs = await conPrefijo('asignaciones', seleccionarPaginado({
+        construirConsulta: (opc) => supabase
+            .from('asignaciones')
+            .select('id, usuario_pagado_id, estado_designacion, categoria_aplicada, rodeos!inner(id, fecha)', opc)
+            .eq('estado', 'activo')
+            .eq('tipo_persona', 'jurado')
+            .gte('rodeos.fecha', desde)
+            .lte('rodeos.fecha', hasta),
+        ordenarPor: 'id'
+    }));
     const todasAsigs = (asigs || []).filter(a => a.estado_designacion !== 'rechazado' && a.usuario_pagado_id);
 
     // Cambio de función (migración 100): quien actuó como JURADO en el
@@ -94,12 +123,13 @@ async function obtenerDatosBase({ desde, hasta }) {
     const faltantes = [...new Set(todasAsigs.map(a => a.usuario_pagado_id).filter(id => !idsJurados.has(id)))];
     const exJurados = [];
     if (faltantes.length > 0) {
-        const { data: otros, error: errOtros } = await supabase
-            .from('usuarios_pagados')
-            .select('id, nombre_completo, categoria, tipo_persona')
-            .in('id', faltantes)
-            .eq('activo', true);
-        if (errOtros) throw new Error('usuarios_pagados (ex jurados): ' + errOtros.message);
+        const otros = await conPrefijo('usuarios_pagados (ex jurados)', seleccionarPorLotes({
+            construirConsulta: (opc) => supabase
+                .from('usuarios_pagados')
+                .select('id, nombre_completo, categoria, tipo_persona', opc)
+                .eq('activo', true),
+            columna: 'id', ids: faltantes, ordenarPor: 'id'
+        }));
         const faltantesSet = new Set(faltantes);
         (otros || []).forEach(u => {
             if (!faltantesSet.has(u.id) || u.tipo_persona === 'jurado') return;
@@ -114,54 +144,53 @@ async function obtenerDatosBase({ desde, hasta }) {
     const rodeoIds = [...new Set(todasAsigs.map(a => a.rodeos?.id).filter(Boolean))];
 
     // evaluaciones (Altera resultado + Consultas WhatsApp) — por rodeo.
+    // Claves únicas en BD (evaluaciones.rodeo_id, notas_rodeo.asignacion_id:
+    // índices UNIQUE; rodeo_notas_secundarias.rodeo_id: 1 fila por rodeo):
+    // el orden de lectura nunca cambia qué fila queda en cada mapa.
     const evalMap = {};
-    if (rodeoIds.length > 0) {
-        const { data, error } = await supabase
+    const evaluaciones = await conPrefijo('evaluaciones', seleccionarPorLotes({
+        construirConsulta: (opc) => supabase
             .from('evaluaciones')
-            .select('rodeo_id, resultados_alterados, casos_whatsapp, casos_whatsapp_bien_jurado, casos_whatsapp_mal_jurado')
-            .in('rodeo_id', rodeoIds)
+            .select('rodeo_id, resultados_alterados, casos_whatsapp, casos_whatsapp_bien_jurado, casos_whatsapp_mal_jurado', opc)
             .eq('anulada', false)
-            .eq('es_historica_importacion', false);
-        if (error) throw new Error('evaluaciones: ' + error.message);
-        (data || []).forEach(e => { evalMap[e.rodeo_id] = e; });
-    }
+            .eq('es_historica_importacion', false),
+        columna: 'rodeo_id', ids: rodeoIds, ordenarPor: 'id'
+    }));
+    evaluaciones.forEach(e => { evalMap[e.rodeo_id] = e; });
 
     // rodeo_notas_secundarias (Nota Delegado) — por rodeo.
     const notaDelegadoMap = {};
-    if (rodeoIds.length > 0) {
-        const { data, error } = await supabase
+    const notasSec = await conPrefijo('rodeo_notas_secundarias', seleccionarPorLotes({
+        construirConsulta: (opc) => supabase
             .from('rodeo_notas_secundarias')
-            .select('rodeo_id, nota_delegado')
-            .in('rodeo_id', rodeoIds);
-        if (error) throw new Error('rodeo_notas_secundarias: ' + error.message);
-        (data || []).forEach(n => {
-            notaDelegadoMap[n.rodeo_id] = n.nota_delegado !== null && n.nota_delegado !== undefined ? parseFloat(n.nota_delegado) : null;
-        });
-    }
+            .select('rodeo_id, nota_delegado', opc),
+        columna: 'rodeo_id', ids: rodeoIds, ordenarPor: 'id'
+    }));
+    notasSec.forEach(n => {
+        notaDelegadoMap[n.rodeo_id] = n.nota_delegado !== null && n.nota_delegado !== undefined ? parseFloat(n.nota_delegado) : null;
+    });
 
     // comision_evaluaciones_jurado (Nota Comisión, grano por jurado vía asignacion_id).
     const notaComisionMap = {};
-    if (asignacionIds.length > 0) {
-        const { data, error } = await supabase
+    const comision = await conPrefijo('comision_evaluaciones_jurado', seleccionarPorLotes({
+        construirConsulta: (opc) => supabase
             .from('comision_evaluaciones_jurado')
-            .select('asignacion_id, nota_individual_calculada')
-            .in('asignacion_id', asignacionIds)
-            .in('estado', ['enviada', 'corregida_admin']);
-        if (error) throw new Error('comision_evaluaciones_jurado: ' + error.message);
-        (data || []).forEach(n => { notaComisionMap[n.asignacion_id] = parseFloat(n.nota_individual_calculada); });
-    }
+            .select('asignacion_id, nota_individual_calculada', opc)
+            .in('estado', ['enviada', 'corregida_admin']),
+        columna: 'asignacion_id', ids: asignacionIds, ordenarPor: 'id'
+    }));
+    comision.forEach(n => { notaComisionMap[n.asignacion_id] = parseFloat(n.nota_individual_calculada); });
 
     // notas_rodeo (Nota Área Deportiva, grano por jurado vía asignacion_id, solo evaluación técnica real).
     const notaADMap = {};
-    if (asignacionIds.length > 0) {
-        const { data, error } = await supabase
+    const notasAD = await conPrefijo('notas_rodeo', seleccionarPorLotes({
+        construirConsulta: (opc) => supabase
             .from('notas_rodeo')
-            .select('asignacion_id, nota')
-            .in('asignacion_id', asignacionIds)
-            .eq('fuente', 'evaluacion_tecnica');
-        if (error) throw new Error('notas_rodeo: ' + error.message);
-        (data || []).forEach(n => { notaADMap[n.asignacion_id] = parseFloat(n.nota); });
-    }
+            .select('asignacion_id, nota', opc)
+            .eq('fuente', 'evaluacion_tecnica'),
+        columna: 'asignacion_id', ids: asignacionIds, ordenarPor: 'id'
+    }));
+    notasAD.forEach(n => { notaADMap[n.asignacion_id] = parseFloat(n.nota); });
 
     return { jurados: [...(jurados || []), ...exJurados], todasAsigs, evalMap, notaDelegadoMap, notaComisionMap, notaADMap };
 }
@@ -311,14 +340,15 @@ function calcularBenchmarksCategoria(filas) {
 async function obtenerManual({ desde, hasta }, usuarioIds) {
     const map = {};
     if (!usuarioIds.length) return map;
-    const { data, error } = await supabase
-        .from('evaluacion_desempeno_manual')
-        .select('usuario_pagado_id, mal_jurado, analisis_tecnico, actualizado_en, actualizado_por')
-        .eq('periodo_desde', desde)
-        .eq('periodo_hasta', hasta)
-        .in('usuario_pagado_id', usuarioIds);
-    if (error) throw new Error('evaluacion_desempeno_manual: ' + error.message);
-    (data || []).forEach(m => { map[m.usuario_pagado_id] = m; });
+    const data = await conPrefijo('evaluacion_desempeno_manual', seleccionarPorLotes({
+        construirConsulta: (opc) => supabase
+            .from('evaluacion_desempeno_manual')
+            .select('usuario_pagado_id, mal_jurado, analisis_tecnico, actualizado_en, actualizado_por', opc)
+            .eq('periodo_desde', desde)
+            .eq('periodo_hasta', hasta),
+        columna: 'usuario_pagado_id', ids: usuarioIds, ordenarPor: 'id'
+    }));
+    data.forEach(m => { map[m.usuario_pagado_id] = m; });
     return map;
 }
 

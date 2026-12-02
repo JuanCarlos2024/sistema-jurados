@@ -316,7 +316,7 @@ function mockSupabaseSecuencial(respuestas) {
         const idx = llamada++;
         const data = respuestas[idx] ?? [];
         const chain = {
-            select: () => chain, eq: () => chain, gte: () => chain, lte: () => chain, in: () => chain,
+            select: () => chain, eq: () => chain, gte: () => chain, lte: () => chain, in: () => chain, order: () => chain, range: () => chain,
             then: (resolve) => Promise.resolve({ data, error: null }).then(resolve)
         };
         return chain;

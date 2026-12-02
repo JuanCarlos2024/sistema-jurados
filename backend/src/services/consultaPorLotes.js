@@ -120,7 +120,62 @@ async function seleccionarPorLotes({
     return filas;
 }
 
+// ─── seleccionarPaginado — consulta SIN `.in()` cuyo volumen crece con el
+// período (p. ej. asignaciones de un año). Sin paginar, PostgREST corta en
+// max_rows (1000) y el resto se pierde SIN error. Mismas garantías que
+// seleccionarPorLotes: páginas de `tamanoPagina`, orden determinista por una
+// columna ÚNICA (obligatoria aquí: sin ella, las páginas pueden solaparse),
+// count=exact en la primera página y verificación final (recuperadas ===
+// total). Además, como el orden es por una clave única, si una página
+// repite una clave ya recibida (datos insertados/borrados durante la
+// lectura desplazaron las páginas) se lanza un error en vez de devolver
+// filas duplicadas u omitidas.
+// @param opciones.construirConsulta  (opcionesSelect) => query builder NUEVO
+//        con from/select(columnas, opcionesSelect) y TODOS los filtros.
+// @param opciones.ordenarPor         columna única (p. ej. 'id'), incluida en el select.
+// @returns Promise<Array> todas las filas.
+async function seleccionarPaginado({ construirConsulta, ordenarPor, tamanoPagina = TAMANO_PAGINA }) {
+    if (typeof construirConsulta !== 'function') throw new Error('construirConsulta debe ser una función');
+    if (!ordenarPor) throw new Error('ordenarPor (columna única) es requerido para paginar de forma determinista');
+    if (!Number.isInteger(tamanoPagina) || tamanoPagina < 1) throw new Error('tamanoPagina inválido');
+
+    const filas = [];
+    const claves = new Set();
+    let offset = 0;
+    let totalEsperado = null;
+    while (true) {
+        const { data, error, count } = await construirConsulta(offset === 0 ? { count: 'exact' } : undefined)
+            .order(ordenarPor, { ascending: true })
+            .range(offset, offset + tamanoPagina - 1);
+        if (error) {
+            throw new ErrorConsultaPorLotes(error.message || String(error), { lote: 1, totalLotes: 1, offset });
+        }
+        if (offset === 0 && typeof count === 'number') totalEsperado = count;
+        const pagina = data || [];
+        for (const f of pagina) {
+            const clave = f?.[ordenarPor];
+            if (clave === undefined) {
+                throw new ErrorConsultaPorLotes(`La columna de orden "${ordenarPor}" debe incluirse en el select`, { lote: 1, totalLotes: 1, offset });
+            }
+            if (claves.has(clave)) {
+                throw new ErrorConsultaPorLotes('Los datos cambiaron durante la lectura paginada (fila repetida); intente nuevamente', { lote: 1, totalLotes: 1, offset });
+            }
+            claves.add(clave);
+            filas.push(f);
+        }
+        if (pagina.length < tamanoPagina) break;
+        offset += tamanoPagina;
+    }
+    if (totalEsperado !== null && filas.length !== totalEsperado) {
+        throw new ErrorConsultaPorLotes(
+            `Resultado incompleto: se recuperaron ${filas.length} de ${totalEsperado} filas (posible límite de filas de la API menor a ${tamanoPagina} o datos modificados durante la lectura)`,
+            { lote: 1, totalLotes: 1, offset }
+        );
+    }
+    return filas;
+}
+
 module.exports = {
-    seleccionarPorLotes, normalizarIds, dividirEnLotes, ErrorConsultaPorLotes,
+    seleccionarPorLotes, seleccionarPaginado, normalizarIds, dividirEnLotes, ErrorConsultaPorLotes,
     TAMANO_LOTE_IDS, TAMANO_PAGINA
 };

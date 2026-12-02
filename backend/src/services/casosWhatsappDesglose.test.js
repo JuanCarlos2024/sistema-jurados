@@ -137,7 +137,9 @@ describe('reporte: agregación Bien / Mal jurado', () => {
 
     test('la consulta del servicio pide las columnas nuevas y la pantalla/Excel muestran Bien jurado', () => {
         const svc = fs.readFileSync(path.join(__dirname, 'evaluacionDesempenoJurados.js'), 'utf8');
-        expect(svc).toContain("casos_whatsapp, casos_whatsapp_bien_jurado, casos_whatsapp_mal_jurado')");
+        // El select de evaluaciones recibe además las opciones de paginación
+        // (consultas por lotes, incidente 2026-12-02): `select('…', opc)`.
+        expect(svc).toMatch(/casos_whatsapp, casos_whatsapp_bien_jurado, casos_whatsapp_mal_jurado'(, opc)?\)/);
         const html = fs.readFileSync(path.join(__dirname, '../../../frontend/admin/evaluacion-desempeno.html'), 'utf8');
         expect(html).toMatch(/key: 'bien_jurado',\s+label: 'Bien jurado'/);
         const excel = fs.readFileSync(path.join(__dirname, '../routes/admin/evaluacion-desempeno.js'), 'utf8');

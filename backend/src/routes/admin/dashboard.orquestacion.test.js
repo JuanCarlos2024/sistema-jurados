@@ -35,7 +35,7 @@ function mockSupabaseSecuencial(respuestas) {
     supabase.from.mockImplementation(() => {
         const data = respuestas[i++] ?? [];
         const chain = {
-            select: () => chain, eq: () => chain, gte: () => chain, lte: () => chain, in: () => chain,
+            select: () => chain, eq: () => chain, gte: () => chain, lte: () => chain, in: () => chain, order: () => chain, range: () => chain,
             then: (resolve) => Promise.resolve({ data, error: null }).then(resolve)
         };
         return chain;
@@ -125,7 +125,7 @@ describe('GET /salidas-matriz — wiring de query params hacia el servicio compa
 
     test('errores del servicio se traducen en 500 sin filtrar detalles internos raros', async () => {
         supabase.from.mockImplementation(() => ({
-            select() { return this; }, eq() { return this; }, gte() { return this; }, lte() { return this; }, in() { return this; },
+            select() { return this; }, eq() { return this; }, gte() { return this; }, lte() { return this; }, in() { return this; }, order() { return this; }, range() { return this; },
             then: (resolve) => Promise.resolve({ data: null, error: { message: 'fallo simulado' } }).then(resolve)
         }));
         const { status, body } = await llamarRutaJson({ query: {} });
