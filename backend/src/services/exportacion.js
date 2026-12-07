@@ -1,6 +1,7 @@
 const ExcelJS = require('exceljs');
 const supabase = require('../config/supabase');
 const { calcularResumenMensual, obtenerRetencion } = require('./calculo');
+const { seleccionarPaginado, seleccionarPorLotes } = require('./consultaPorLotes');
 const {
     construirQueryRodeosFiltrada, cargarStatsAsignacionesPorRodeo, cargarIndicadoresAdjuntosPorRodeo, cargarNotasPorRodeo,
     cargarEstadoCartillaDelegadoUnificadoPorRodeo, cargarEstadoCartillaJuradoUnificadoPorRodeo, cargarNotaAreaDeportivaPorRodeo
@@ -71,6 +72,38 @@ function fechaExcelReal(fechaIso) {
 }
 const NUMFMT_FECHA_CHILENA = 'dd/mm/yyyy';
 
+// Planilla histórica (2026-12-07): las personas de la planilla de un mes son
+// las que tuvieron designaciones en ESE mes, cualquiera sea su estado ACTUAL.
+// Antes se recorrían solo los usuarios hoy activos (`activo = true`), por lo
+// que una persona desactivada después desaparecía de las planillas de los
+// meses en que sí ejerció. Mismo rango y mismo criterio de designación
+// (`estado = 'activo'`, fecha del rodeo dentro del mes) que
+// calcularResumenMensual(), que sigue siendo el único cálculo de montos.
+// Errores explícitos: nunca una planilla parcial.
+async function cargarPersonasConDesignacionesDelMes(año, mes) {
+    const y = parseInt(año, 10), m = parseInt(mes, 10);
+    const fechaInicio = `${y}-${String(m).padStart(2, '0')}-01`;
+    const fechaFin = `${y}-${String(m).padStart(2, '0')}-${String(new Date(Date.UTC(y, m, 0)).getUTCDate()).padStart(2, '0')}`;
+    const asignaciones = await seleccionarPaginado({
+        construirConsulta: (opc) => supabase.from('asignaciones')
+            .select('id, usuario_pagado_id, rodeos!inner(fecha)', opc)
+            .eq('estado', 'activo')
+            .gte('rodeos.fecha', fechaInicio)
+            .lte('rodeos.fecha', fechaFin),
+        ordenarPor: 'id'
+    }).catch(e => { throw new Error('asignaciones del mes: ' + e.message); });
+    const ids = [...new Set(asignaciones.map(a => a.usuario_pagado_id).filter(Boolean))];
+    if (ids.length === 0) return [];
+    const usuarios = await seleccionarPorLotes({
+        construirConsulta: (opc) => supabase.from('usuarios_pagados').select('id, codigo_interno, nombre_completo, tipo_persona', opc),
+        columna: 'id', ids, ordenarPor: 'id'
+    }).catch(e => { throw new Error('usuarios_pagados: ' + e.message); });
+    if (usuarios.length !== ids.length) throw new Error(`usuarios_pagados: se esperaban ${ids.length} personas y se obtuvieron ${usuarios.length}`);
+    // Orden estable (antes dependía del orden físico de la tabla).
+    return usuarios.sort((a, b) => String(a.nombre_completo || '').localeCompare(String(b.nombre_completo || ''), 'es', { sensitivity: 'base' })
+        || String(a.id).localeCompare(String(b.id)));
+}
+
 /**
  * Exportar resumen mensual completo del sistema.
  */
@@ -106,11 +139,8 @@ async function exportarResumenMensual(año, mes, res) {
     });
     ws.getRow(1).height = 20;
 
-    // Obtener todos los usuarios
-    const { data: usuarios } = await supabase
-        .from('usuarios_pagados')
-        .select('id, codigo_interno, nombre_completo, tipo_persona')
-        .eq('activo', true);
+    // Personas con designaciones en el mes (activas o no hoy) — ver arriba.
+    const usuarios = await cargarPersonasConDesignacionesDelMes(año, mes);
 
     const porcentaje = await obtenerRetencion();
     let rowNum = 2;
@@ -120,6 +150,9 @@ async function exportarResumenMensual(año, mes, res) {
         if (!resumen.asignaciones || resumen.asignaciones.length === 0) continue;
 
         for (const a of resumen.asignaciones) {
+            // Solo designaciones pagables: las que calcularResumenMensual ya
+            // excluye de los totales (rechazadas) no se listan como pago.
+            if (a.excluido_de_totales) continue;
             const fila = ws.getRow(rowNum);
             const brutoRow = a.pago_base_calculado + (a.bono_aprobado || 0);
             const retMonto = Math.round(brutoRow * porcentaje / 100);
@@ -127,7 +160,9 @@ async function exportarResumenMensual(año, mes, res) {
             fila.values = [
                 usuario.codigo_interno,
                 usuario.nombre_completo,
-                usuario.tipo_persona === 'jurado' ? 'Jurado' : 'Delegado Rentado',
+                // Función ejercida en ESA designación (cambio de función,
+                // migración 100); la actual solo si la designación no la trae.
+                (a.tipo_persona || usuario.tipo_persona) === 'jurado' ? 'Jurado' : 'Delegado Rentado',
                 a.rodeos?.club,
                 a.rodeos?.asociacion,
                 a.rodeos?.fecha,
