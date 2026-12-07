@@ -139,8 +139,9 @@ cargar();
 
 async function cargar() {
     try {
-        const { data: evals } = await api.get('/admin/reportes/evaluaciones');
-        render(evals || []);
+        // Release 4: la API responde un arreglo (antes `{ data }` → siempre vacío).
+        const resp = await api.get('/admin/reportes/evaluaciones');
+        render(Array.isArray(resp) ? resp : (Array.isArray(resp?.data) ? resp.data : []));
     } catch(e) {
         document.getElementById('contenido').innerHTML =
             `<div class="alerta alerta-error">${sanitizar(e.message || 'Error al cargar datos')}</div>`;
@@ -163,9 +164,9 @@ function render(evals) {
     // % sin descuento y % faltas sobre total de casos
     let sumTotal = 0, sumSinDesc = 0, sumFaltas = 0;
     evals.forEach(e => {
-        sumTotal    += (e.total_casos || 0);
-        sumSinDesc  += (e.sin_descuento || 0);
-        sumFaltas   += (e.faltas_confirmadas || 0);
+        sumTotal    += ((e.casos_total ?? e.total_casos) || 0);
+        sumSinDesc  += ((e.casos_sin_descuento ?? e.sin_descuento) || 0);
+        sumFaltas   += ((e.casos_faltas ?? e.faltas_confirmadas) || 0);
     });
     const pctSinDesc = sumTotal > 0 ? Math.round(sumSinDesc / sumTotal * 100) : null;
     const pctFaltas  = sumTotal > 0 ? Math.round(sumFaltas  / sumTotal * 100) : null;
@@ -240,8 +241,8 @@ function render(evals) {
                 <td><strong>${sanitizar(rodeo.club || '—')}</strong><br><span style="font-size:11px;color:var(--gris);">${sanitizar(rodeo.asociacion || '')}</span></td>
                 <td>${sanitizar(rodeo.fecha || '—')}</td>
                 <td><span class="badge-eval badge-${e.estado}" style="font-size:11px;">${sanitizar(ESTADO_LABEL[e.estado] || e.estado)}</span></td>
-                <td style="text-align:center;">${e.total_casos ?? 0}</td>
-                <td style="text-align:center;">${e.faltas_confirmadas ?? 0}</td>
+                <td style="text-align:center;">${e.casos_total ?? e.total_casos ?? 0}</td>
+                <td style="text-align:center;">${e.casos_faltas ?? e.faltas_confirmadas ?? 0}</td>
                 <td style="text-align:center;">${notaHtml}</td>
                 <td style="text-align:center;">${tiempoHtml}</td>
                 <td><a href="/admin/evaluacion-detalle.html?id=${e.id}" class="btn btn-secundario btn-pequeño" style="text-decoration:none;white-space:nowrap;">Ver →</a></td>

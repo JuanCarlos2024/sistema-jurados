@@ -197,8 +197,8 @@ async function buscarEvaluaciones() {
 
     try {
         const qs = params.toString();
-        const { data } = await api.get('/admin/reportes/evaluaciones' + (qs ? '?' + qs : ''));
-        renderTablaEvaluaciones(data || [], contenedor);
+        const resp = await api.get('/admin/reportes/evaluaciones' + (qs ? '?' + qs : ''));
+        renderTablaEvaluaciones(listaApi(resp), contenedor);
     } catch(e) {
         contenedor.innerHTML = `<div class="alerta alerta-error">${sanitizar(e.message || 'Error al cargar')}</div>`;
     }
@@ -217,6 +217,10 @@ const ESTADO_LABEL = {
     pendiente_comision: 'Pend. comisión', pendiente_aprobacion: 'Pend. aprobación',
     devuelto: 'Devuelto', aprobado: 'Aprobado', publicado: 'Publicado', cerrado: 'Cerrado'
 };
+
+// Release 4: la API responde un arreglo (antes se leía `{ data }`, siempre
+// vacío → "Sin resultados" aunque hubiera datos).
+function listaApi(resp) { return Array.isArray(resp) ? resp : (Array.isArray(resp?.data) ? resp.data : []); }
 
 function renderTablaEvaluaciones(data, contenedor) {
     if (data.length === 0) {
@@ -256,11 +260,11 @@ function renderTablaEvaluaciones(data, contenedor) {
             <td>${sanitizar(rodeo.asociacion || '—')}</td>
             <td style="white-space:nowrap;">${sanitizar(rodeo.fecha || '—')}</td>
             <td><span class="badge-eval badge-${e.estado}" style="font-size:11px;">${sanitizar(ESTADO_LABEL[e.estado] || e.estado)}</span></td>
-            <td style="text-align:center;">${e.total_casos ?? 0}</td>
-            <td style="text-align:center;">${e.sin_descuento ?? 0}</td>
-            <td style="text-align:center;">${e.faltas_confirmadas ?? 0}</td>
-            <td style="text-align:center;">${e.derivados_comision ?? 0}</td>
-            <td style="text-align:center;">${e.jurados_evaluados ?? 0}</td>
+            <td style="text-align:center;">${e.casos_total ?? e.total_casos ?? 0}</td>
+            <td style="text-align:center;">${e.casos_sin_descuento ?? e.sin_descuento ?? 0}</td>
+            <td style="text-align:center;">${e.casos_faltas ?? e.faltas_confirmadas ?? 0}</td>
+            <td style="text-align:center;">${e.casos_derivados ?? e.derivados_comision ?? 0}</td>
+            <td style="text-align:center;">${e.jurados_count ?? e.jurados_evaluados ?? 0}</td>
             <td style="text-align:center;">${notaHtml}</td>
             <td style="text-align:center;">${tiempoHtml}</td>
             <td><a href="/admin/evaluacion-detalle.html?id=${e.id}" class="btn btn-secundario btn-pequeño" style="text-decoration:none;white-space:nowrap;">Ver →</a></td>
@@ -287,7 +291,7 @@ async function buscarJurados() {
 
     try {
         const qs = params.toString();
-        const { data } = await api.get('/admin/reportes/jurados' + (qs ? '?' + qs : ''));
+        const data = listaApi(await api.get('/admin/reportes/jurados' + (qs ? '?' + qs : '')));
         renderTablaJurados(data || [], contenedor);
     } catch(e) {
         contenedor.innerHTML = `<div class="alerta alerta-error">${sanitizar(e.message || 'Error al cargar')}</div>`;
@@ -350,17 +354,17 @@ function renderTablaJurados(data, contenedor) {
             : '<span style="font-size:11px;color:var(--gris);">Manual</span>';
 
         html += `<tr>
-            <td><strong>${sanitizar(usr.nombre || '—')}</strong></td>
+            <td><strong>${sanitizar(usr.nombre_completo || usr.nombre || '—')}</strong></td>
             <td style="font-size:12px;">${sanitizar(usr.rut || '—')}</td>
-            <td>${sanitizar(usr.categoria || '—')}</td>
+            <td>${sanitizar(r.categoria_aplicada || '—')}</td><!-- categoría HISTÓRICA de la designación (decisión 2026-12-07) -->
             <td>${sanitizar(rodeo.club || '—')}</td>
             <td>${sanitizar(rodeo.asociacion || '—')}</td>
             <td style="white-space:nowrap;">${sanitizar(rodeo.fecha || '—')}</td>
             <td style="text-align:center;">${notaHtml}</td>
             <td style="text-align:center;">${r.puntaje_evaluacion ?? '—'}</td>
             <td>${calHtml}</td>
-            <td style="text-align:center;">${r.respuestas_acepta ?? 0}</td>
-            <td style="text-align:center;">${r.respuestas_rechaza ?? 0}</td>
+            <td style="text-align:center;">${r.acepta_count ?? r.respuestas_acepta ?? 0}</td>
+            <td style="text-align:center;">${r.rechaza_count ?? r.respuestas_rechaza ?? 0}</td>
             <td>${fuenteHtml}</td>
         </tr>`;
     });

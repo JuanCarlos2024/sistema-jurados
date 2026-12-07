@@ -2,6 +2,7 @@ const express = require('express');
 const router = express.Router();
 const { calcularResumenMensual } = require('../../services/calculo');
 const supabase = require('../../config/supabase');
+const { seleccionarPorLotes, seleccionarPaginado } = require('../../services/consultaPorLotes');
 
 // GET /api/usuario/resumen/historial
 // Retorna todos los meses con totales para el historial financiero
@@ -49,11 +50,12 @@ router.get('/desempeno', async (req, res) => {
     const uid = req.usuario.id;
     try {
         // 1. Perfil para obtener categoría y tipo
-        const { data: perfil } = await supabase
+        const { data: perfil, error: errPerfil } = await supabase
             .from('usuarios_pagados')
             .select('categoria, tipo_persona')
             .eq('id', uid)
-            .single();
+            .maybeSingle();
+        if (errPerfil) throw new Error('usuarios_pagados: ' + errPerfil.message);
 
         const esDelegado = perfil?.tipo_persona === 'delegado_rentado';
         const categoria  = esDelegado ? 'DR' : (perfil?.categoria || null);
@@ -67,12 +69,16 @@ router.get('/desempeno', async (req, res) => {
         // evaluación" (un rodeo futuro nunca tiene evaluación, no porque
         // esté atrasada sino porque aún no se jura).
         const hoyChile = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Santiago' }).format(new Date());
-        const { data: asigs } = await supabase
-            .from('asignaciones')
-            .select('id, rodeo_id, estado_designacion, rodeos(fecha)')
-            .eq('usuario_pagado_id', uid)
-            .eq('estado', 'activo')
-            .eq('publicado', true);
+        // Release 4: paginada (todas las temporadas del jurado) y con error explícito.
+        const asigs = await seleccionarPaginado({
+            construirConsulta: (opc) => supabase
+                .from('asignaciones')
+                .select('id, rodeo_id, estado_designacion, rodeos(fecha)', opc)
+                .eq('usuario_pagado_id', uid)
+                .eq('estado', 'activo')
+                .eq('publicado', true),
+            ordenarPor: 'id'
+        }).catch(e => { throw new Error('asignaciones: ' + e.message); });
 
         const propias = (asigs || []).filter(a =>
             a.estado_designacion !== 'rechazado' && a.rodeos?.fecha && a.rodeos.fecha <= hoyChile
@@ -92,15 +98,23 @@ router.get('/desempeno', async (req, res) => {
         const rodeoIdsPropios = [...new Set(propias.map(a => a.rodeo_id).filter(Boolean))];
         let rodeos_alterados = 0;
         let rodeos_pendientes_evaluacion = 0;
+        // Release 4 (2026-12-07): lecturas por lotes/paginadas y con errores
+        // explícitos (antes: un fallo se mostraba como "sin promedio" o como
+        // rodeos "pendientes"; el promedio de categoría leía TODAS las
+        // asignaciones de los pares sin paginar y con un `.in()` que crece cada
+        // temporada). Mismas reglas; redondeo exacto (sin depender del orden).
+        const conPrefijo = async (p, prom) => { try { return await prom; } catch (e) { throw new Error(p + ': ' + e.message); } };
+        const redondear = (n, d) => { const f = 10 ** d; return Math.round(Number((n * f).toPrecision(12))) / f; };
         if (rodeoIdsPropios.length > 0) {
-            const { data: evalsPropios } = await supabase
-                .from('evaluaciones')
-                .select('rodeo_id, estado, resultados_alterados')
-                .in('rodeo_id', rodeoIdsPropios)
-                .eq('anulada', false)
-                .eq('es_historica_importacion', false);
+            const evalsPropios = await conPrefijo('evaluaciones', seleccionarPorLotes({
+                construirConsulta: (opc) => supabase.from('evaluaciones')
+                    .select('id, rodeo_id, estado, resultados_alterados', opc)
+                    .eq('anulada', false)
+                    .eq('es_historica_importacion', false),
+                columna: 'rodeo_id', ids: rodeoIdsPropios, ordenarPor: 'id'
+            }));
             const evalMapPropio = {};
-            (evalsPropios || []).forEach(e => { evalMapPropio[e.rodeo_id] = e; });
+            evalsPropios.forEach(e => { evalMapPropio[e.rodeo_id] = e; });
 
             for (const rodeoId of rodeoIdsPropios) {
                 const ev = evalMapPropio[rodeoId];
@@ -113,53 +127,52 @@ router.get('/desempeno', async (req, res) => {
         }
         // Un decimal; "Sin datos" (null) si no hay rodeos asistidos — nunca división por cero.
         const porcentaje_alteracion = total_rodeos > 0
-            ? Math.round((rodeos_alterados / total_rodeos) * 1000) / 10
+            ? redondear((rodeos_alterados / total_rodeos) * 100, 1)
             : null;
 
         // 3. Notas propias
         let promedio_nota = null;
         if (propiosIds.length > 0) {
-            const { data: notas } = await supabase
-                .from('notas_rodeo')
-                .select('nota')
-                .in('asignacion_id', propiosIds);
-            const vals = (notas || []).map(n => parseFloat(n.nota)).filter(n => !isNaN(n));
+            const notas = await conPrefijo('notas_rodeo', seleccionarPorLotes({
+                construirConsulta: (opc) => supabase.from('notas_rodeo').select('id, nota', opc),
+                columna: 'asignacion_id', ids: propiosIds, ordenarPor: 'id'
+            }));
+            const vals = notas.map(n => parseFloat(n.nota)).filter(n => !isNaN(n));
             if (vals.length > 0)
-                promedio_nota = Math.round((vals.reduce((s, n) => s + n, 0) / vals.length) * 100) / 100;
+                promedio_nota = redondear(vals.reduce((s, n) => s + n, 0) / vals.length, 2);
         }
 
-        // 4. Promedio de categoría (todos los usuarios del mismo tipo/categoría)
+        // 4. Promedio de categoría (todos los usuarios ACTIVOS del mismo tipo/categoría — regla vigente)
         let promedio_categoria = null;
         if (categoria) {
-            const qPares = supabase
-                .from('usuarios_pagados')
-                .select('id')
-                .eq('activo', true);
-            const { data: pares } = esDelegado
-                ? await qPares.eq('tipo_persona', 'delegado_rentado')
-                : await qPares.eq('tipo_persona', 'jurado').eq('categoria', categoria);
-
-            const pareIds = (pares || []).map(u => u.id);
+            const pares = await conPrefijo('usuarios_pagados (pares)', seleccionarPaginado({
+                construirConsulta: (opc) => {
+                    const q = supabase.from('usuarios_pagados').select('id', opc).eq('activo', true);
+                    return esDelegado ? q.eq('tipo_persona', 'delegado_rentado') : q.eq('tipo_persona', 'jurado').eq('categoria', categoria);
+                },
+                ordenarPor: 'id'
+            }));
+            const pareIds = pares.map(u => u.id);
             if (pareIds.length > 0) {
-                const { data: asigsPares } = await supabase
-                    .from('asignaciones')
-                    .select('id, estado_designacion')
-                    .eq('estado', 'activo')
-                    .eq('publicado', true)
-                    .in('usuario_pagado_id', pareIds);
-
-                const asigIdsPares = (asigsPares || [])
+                const asigsPares = await conPrefijo('asignaciones (pares)', seleccionarPorLotes({
+                    construirConsulta: (opc) => supabase.from('asignaciones')
+                        .select('id, estado_designacion', opc)
+                        .eq('estado', 'activo')
+                        .eq('publicado', true),
+                    columna: 'usuario_pagado_id', ids: pareIds, ordenarPor: 'id'
+                }));
+                const asigIdsPares = asigsPares
                     .filter(a => a.estado_designacion !== 'rechazado')
                     .map(a => a.id);
 
                 if (asigIdsPares.length > 0) {
-                    const { data: notasPares } = await supabase
-                        .from('notas_rodeo')
-                        .select('nota')
-                        .in('asignacion_id', asigIdsPares);
-                    const vals = (notasPares || []).map(n => parseFloat(n.nota)).filter(n => !isNaN(n));
+                    const notasPares = await conPrefijo('notas_rodeo (pares)', seleccionarPorLotes({
+                        construirConsulta: (opc) => supabase.from('notas_rodeo').select('id, nota', opc),
+                        columna: 'asignacion_id', ids: asigIdsPares, ordenarPor: 'id'
+                    }));
+                    const vals = notasPares.map(n => parseFloat(n.nota)).filter(n => !isNaN(n));
                     if (vals.length > 0)
-                        promedio_categoria = Math.round((vals.reduce((s, n) => s + n, 0) / vals.length) * 100) / 100;
+                        promedio_categoria = redondear(vals.reduce((s, n) => s + n, 0) / vals.length, 2);
                 }
             }
         }

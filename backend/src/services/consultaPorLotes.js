@@ -87,6 +87,10 @@ async function seleccionarPorLotes({
 
     const lotes = dividirEnLotes(unicos, tamanoLote);
     const filas = [];
+    // Release 4: con columna de orden única, una fila repetida entre páginas
+    // (datos modificados durante la lectura) se informa como error — mismo
+    // criterio que seleccionarPaginado; antes se devolvía duplicada.
+    const claves = ordenarPor ? new Set() : null;
     for (let i = 0; i < lotes.length; i++) {
         let offset = 0;
         let totalEsperado = null;
@@ -102,7 +106,18 @@ async function seleccionarPorLotes({
             }
             if (offset === 0 && typeof count === 'number') totalEsperado = count;
             const pagina = data || [];
-            for (const f of pagina) filas.push(f);
+            for (const f of pagina) {
+                if (claves) {
+                    const clave = f?.[ordenarPor];
+                    if (clave !== undefined) {
+                        if (claves.has(clave)) {
+                            throw new ErrorConsultaPorLotes('Los datos cambiaron durante la lectura por lotes (fila repetida); intente nuevamente', { lote: i + 1, totalLotes: lotes.length, offset });
+                        }
+                        claves.add(clave);
+                    }
+                }
+                filas.push(f);
+            }
             recuperadas += pagina.length;
             if (pagina.length < tamanoPagina) break;
             offset += tamanoPagina;
@@ -175,7 +190,58 @@ async function seleccionarPaginado({ construirConsulta, ordenarPor, tamanoPagina
     return filas;
 }
 
+// ─── seleccionarPorCursor — paginación por clave (keyset), Release 4 ──────
+// Alternativa a seleccionarPaginado para lecturas largas: en vez de
+// `range(offset)` pide "las siguientes N filas con columna > último valor
+// leído", ordenado por esa columna ÚNICA. Garantías:
+//   · cada fila que exista durante TODA la lectura se lee exactamente una vez,
+//     aunque se inserten o borren otras filas entre páginas (con offset, un
+//     borrado desplaza las páginas y una fila puede quedar sin leer);
+//   · sin repetidos por construcción (la clave avanza estrictamente);
+//   · NO es una fotografía transaccional: una fila insertada o borrada
+//     durante la lectura puede o no aparecer, y dos tablas leídas por
+//     separado no comparten un mismo instante. Para cálculos que exijan
+//     consistencia total corresponde una función SQL (RPC) en una sola
+//     transacción.
+//   · count=exact en la 1.ª consulta; si al terminar el total difiere, se
+//     informa el error (posible límite de filas o datos modificados).
+// Requisitos: `columna` única, comparable con `gt` (uuid/texto/número) e
+// incluida en el select; construirConsulta(opc) sin .order/.range/.limit.
+async function seleccionarPorCursor({ construirConsulta, columna = 'id', tamanoPagina = TAMANO_PAGINA }) {
+    if (typeof construirConsulta !== 'function') throw new Error('construirConsulta debe ser una función');
+    if (!Number.isInteger(tamanoPagina) || tamanoPagina < 1) throw new Error('tamanoPagina inválido');
+    const filas = [];
+    let ultimo = null;
+    let totalEsperado = null;
+    for (let pagina = 0; ; pagina++) {
+        let q = construirConsulta(pagina === 0 ? { count: 'exact' } : undefined);
+        if (ultimo !== null) q = q.gt(columna, ultimo);
+        const { data, error, count } = await q.order(columna, { ascending: true }).limit(tamanoPagina);
+        if (error) throw new ErrorConsultaPorLotes(error.message || String(error), { lote: 1, totalLotes: 1, offset: filas.length });
+        if (pagina === 0 && typeof count === 'number') totalEsperado = count;
+        const datos = data || [];
+        for (const f of datos) {
+            const clave = f?.[columna];
+            if (clave === undefined) throw new ErrorConsultaPorLotes(`La columna de cursor "${columna}" debe incluirse en el select`, { lote: 1, totalLotes: 1, offset: filas.length });
+            const avanza = (typeof clave === 'number' && typeof ultimo === 'number') ? clave > ultimo : String(clave) > String(ultimo);
+            if (ultimo !== null && !avanza) {
+                throw new ErrorConsultaPorLotes('El cursor no avanzó (orden inconsistente); intente nuevamente', { lote: 1, totalLotes: 1, offset: filas.length });
+            }
+            ultimo = clave;
+            filas.push(f);
+        }
+        if (datos.length < tamanoPagina) break;
+    }
+    if (totalEsperado !== null && filas.length !== totalEsperado) {
+        throw new ErrorConsultaPorLotes(
+            `Resultado incompleto: se recuperaron ${filas.length} de ${totalEsperado} filas (posible límite de filas de la API menor a ${tamanoPagina} o datos modificados durante la lectura)`,
+            { lote: 1, totalLotes: 1, offset: filas.length }
+        );
+    }
+    return filas;
+}
+
 module.exports = {
-    seleccionarPorLotes, seleccionarPaginado, normalizarIds, dividirEnLotes, ErrorConsultaPorLotes,
+    seleccionarPorLotes, seleccionarPaginado, seleccionarPorCursor, normalizarIds, dividirEnLotes, ErrorConsultaPorLotes,
     TAMANO_LOTE_IDS, TAMANO_PAGINA
 };

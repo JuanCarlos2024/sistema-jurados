@@ -27,7 +27,7 @@ async function conPrefijo(prefijo, promesa) {
 async function leerRodeosDelFiltro({ temporada, asociacion }) {
     return conPrefijo('rodeos', seleccionarPaginado({
         construirConsulta: (opc) => {
-            let q = supabase.from('rodeos').select('id, club, asociacion, fecha', opc);
+            let q = supabase.from('rodeos').select('id, club, asociacion, fecha, tipo_rodeo_nombre', opc);
             if (temporada) {
                 const anio = parseInt(temporada);
                 if (!isNaN(anio)) q = q.gte('fecha', `${anio}-01-01`).lte('fecha', `${anio}-12-31`);

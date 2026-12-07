@@ -31,9 +31,12 @@ async function leerPaginado(construir) {
         const { data, error } = await construir(p * PAGINA, p * PAGINA + PAGINA - 1);
         if (error) throw new Error(error.message);
         filas.push(...(data || []));
-        if (!data || data.length < PAGINA) break;
+        if (!data || data.length < PAGINA) return filas;
     }
-    return filas;
+    // Release 4 (2026-12-07): antes, al agotar MAX_PAGINAS el ciclo terminaba
+    // y devolvía las filas leídas como si fueran todas (truncamiento
+    // silencioso con varias temporadas de disponibilidad). Nunca un parcial.
+    throw new Error(`Resultado incompleto: se alcanzó el máximo de ${MAX_PAGINAS} páginas (${MAX_PAGINAS * PAGINA} filas) sin terminar la lectura. No se muestran datos incompletos.`);
 }
 
 async function leerPorLotes(ids, construir) {

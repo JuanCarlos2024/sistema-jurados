@@ -27,7 +27,8 @@ const {
     resolverFiltroTemporadaRodeos, construirAuditoriaAsignacionTemporada
 } = require('../../services/temporadas');
 const {
-    construirQueryRodeosFiltrada, obtenerTodosLosIdsFiltrados, cargarStatsAsignacionesPorRodeo,
+    construirQueryRodeosFiltrada, construirConsultaRodeosFiltrada, leerRodeosDeConsulta, requiereLecturaRobusta,
+    obtenerTodosLosIdsFiltrados, cargarStatsAsignacionesPorRodeo,
     calcularPendientesPorRodeo, cargarNotasPorRodeo, cargarNotaAreaDeportivaPorRodeo
 } = require('../../services/rodeosListado');
 // Auditoría de elegibilidad (Etapa A) — GET /:id/jurados-disponibles (usado
@@ -112,13 +113,38 @@ router.get('/', soloNoAnalista, soloNoComisionTecnica, capturar('No se pudo carg
             if (rodeos.length !== idsPagina.length) return res.status(500).json({ error: 'No se pudieron recuperar todos los rodeos de la página. Intenta nuevamente.' });
         }
     } else {
-        const { query, vacioPorFiltro } = await construirQueryRodeosFiltrada(req.query, SELECT_RODEOS);
-        if (vacioPorFiltro) return res.json({ data: [], total: 0, page: parseInt(page), limit: parseInt(limit) });
+        // Release 4: con filtros que producen listas de cientos de rodeos
+        // (estado del jurado, designaciones, cartillas, notas, búsqueda por
+        // jurado…) el `.in('id', …)` de la consulta paginada rompía las
+        // cabeceras (HTTP 500). Ahora: misma selección que la exportación y
+        // los contadores (leerRodeosDeConsulta), se cuenta el total exacto y se
+        // lee solo la página por id. Sin listas, la paginación sigue en la base
+        // con el mismo orden único (fecha desc, id asc) — el id evita que
+        // rodeos de la misma fecha se repitan u omitan entre páginas.
+        const consulta = await construirConsultaRodeosFiltrada(req.query, SELECT_RODEOS);
+        if (consulta.vacioPorFiltro) return res.json({ data: [], total: 0, page: parseInt(page), limit: parseInt(limit) });
 
-        const { data, error, count: countQuery } = await query.range(offset, offset + parseInt(limit) - 1);
-        if (error) return res.status(500).json({ error: error.message });
-        rodeos = data;
-        count = countQuery;
+        if (requiereLecturaRobusta(consulta)) {
+            const todos = await leerRodeosDeConsulta(consulta, 'id, fecha');
+            count = todos.length;
+            const idsPagina = todos.slice(offset, offset + parseInt(limit)).map(r => r.id);
+            rodeos = [];
+            if (idsPagina.length > 0) {
+                const { data, error } = await supabase.from('rodeos').select(SELECT_RODEOS).in('id', idsPagina);
+                if (error) return res.status(500).json({ error: error.message });
+                const porId = {};
+                (data || []).forEach(r => { porId[r.id] = r; });
+                rodeos = idsPagina.map(id => porId[id]).filter(Boolean);
+                if (rodeos.length !== idsPagina.length) return res.status(500).json({ error: 'No se pudieron recuperar todos los rodeos de la página. Intenta nuevamente.' });
+            }
+        } else {
+            const { data, error, count: countQuery } = await consulta.construir({ count: 'exact' })
+                .order('fecha', { ascending: false }).order('id', { ascending: true })
+                .range(offset, offset + parseInt(limit) - 1);
+            if (error) return res.status(500).json({ error: error.message });
+            rodeos = data;
+            count = countQuery;
+        }
     }
 
     // Herencia de categoría desde tipo_rodeo si el rodeo no tiene categoría propia

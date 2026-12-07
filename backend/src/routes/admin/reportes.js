@@ -12,6 +12,7 @@ const supabase = require('../../config/supabase');
 const { obtenerRetencion } = require('../../services/calculo');
 const { obtenerResumenJurados } = require('../../services/resumenJurados');
 const { cargarDatosExportEvaluaciones, cargarDatosExportJurados } = require('../../services/reportesEvaluacionTecnicaExport');
+const { seleccionarPorLotes, seleccionarPaginado } = require('../../services/consultaPorLotes');
 
 // ─── Helper: construir rango de fechas desde filtros ──────────
 function buildRango(año, mes, fechaDesde, fechaHasta) {
@@ -37,6 +38,7 @@ function buildRango(año, mes, fechaDesde, fechaHasta) {
 async function queryAsignaciones(filtros) {
     const { año, mes, fechaDesde, fechaHasta, usuario_pagado_id, categoria, asociacion, club, tipo_rodeo_id, categoria_rodeo_id } = filtros;
 
+    const construirConFiltros = (opc) => {
     let q = supabase
         .from('asignaciones')
         .select(`
@@ -45,7 +47,7 @@ async function queryAsignaciones(filtros) {
             estado_designacion, distancia_km, nombre_importado, created_at,
             usuarios_pagados(id, codigo_interno, nombre_completo, rut, categoria, tipo_persona),
             rodeos!inner(id, club, asociacion, fecha, tipo_rodeo_nombre, duracion_dias, tipo_rodeo_id, categoria_rodeo_nombre)
-        `)
+        `, opc)
         .eq('estado', 'activo');
 
     const rango = buildRango(año, mes, fechaDesde, fechaHasta);
@@ -58,20 +60,40 @@ async function queryAsignaciones(filtros) {
     if (club)               q = q.ilike('rodeos.club', `%${club}%`);
     if (tipo_rodeo_id)      q = q.eq('rodeos.tipo_rodeo_id', tipo_rodeo_id);
     if (categoria_rodeo_id) q = q.eq('rodeos.categoria_rodeo_id', categoria_rodeo_id);
+    return q;
+    };
 
-    const { data, error } = await q.order('rodeos(fecha)', { ascending: false });
-    if (error) throw new Error('Error en query asignaciones: ' + error.message);
-    return data || [];
+    // (antes: un solo `await q` sin paginar — ver nota en agregarBonos)
+    const data = await seleccionarPaginado({ construirConsulta: (opc) => construirConFiltros(opc), ordenarPor: 'id' })
+        .catch(e => { throw new Error('Error en query asignaciones: ' + e.message); });
+    // Mismo orden que antes (fecha del rodeo descendente), id como desempate estable.
+    return data.sort((a, b) => String(b.rodeos?.fecha || '').localeCompare(String(a.rodeos?.fecha || '')) || (String(a.id) < String(b.id) ? -1 : 1));
 }
 
+// Decisión 2026-12-07: los reportes financieros usan el mismo criterio de
+// inclusión que el cálculo oficial de pagos (calcularResumenMensual): las
+// designaciones RECHAZADAS no suman (las anuladas ya se excluyen por
+// estado='activo'; un jurado reemplazado no figura porque el reemplazo
+// reescribe la designación). Las pendientes de aceptación siguen sumando.
+const esPagable = (a) => a.estado_designacion !== 'rechazado';
+
 // ─── Agregar bonos aprobados a asignaciones ───────────────────
+// Release 4 (2026-12-07): antes, con el año completo, el `.in('asignacion_id',
+// todas las asignaciones)` de bonos fallaba (cabeceras > 16 KB) y el error se
+// ignoraba: los reportes por asociación/club/tipo/jurado/categoría y el Excel
+// agregado informaban los bonos en $0 SIN aviso. Las asignaciones tampoco se
+// paginaban (corte silencioso en 1000). Ahora: asignaciones paginadas, bonos
+// por lotes, errores explícitos. Mismas reglas de suma de bonos que antes.
 async function agregarBonos(asignaciones) {
     if (!asignaciones.length) return asignaciones;
     const ids = asignaciones.map(a => a.id);
-    const { data: bonos } = await supabase
-        .from('bonos_solicitados')
-        .select('asignacion_id, estado, monto_aprobado, monto_solicitado, distancia_declarada')
-        .in('asignacion_id', ids);
+    const bonos = await seleccionarPorLotes({
+        construirConsulta: (opc) => supabase.from('bonos_solicitados')
+            .select('id, asignacion_id, estado, monto_aprobado, monto_solicitado, distancia_declarada, created_at', opc),
+        columna: 'asignacion_id', ids, ordenarPor: 'id'
+    }).catch(e => { throw new Error('bonos_solicitados: ' + e.message); });
+    // Orden estable por solicitud (el "último bono" se toma como antes: el último de la lista).
+    bonos.sort((a, b) => String(a.created_at || '').localeCompare(String(b.created_at || '')) || (String(a.id) < String(b.id) ? -1 : 1));
 
     const bonoMap = {};
     (bonos || []).forEach(b => {
@@ -244,7 +266,7 @@ router.get('/por-asociacion', async (req, res) => {
         const conBonos     = await agregarBonos(asignaciones);
 
         const mapa = {};
-        for (const a of conBonos) {
+        for (const a of conBonos.filter(esPagable)) {
             const asoc = a.rodeos?.asociacion || 'Sin asociación';
             if (!mapa[asoc]) mapa[asoc] = { asociacion: asoc, cant_rodeos: new Set(), cant_jurados: 0, total_pago_base: 0, total_bono_aprobado: 0 };
             mapa[asoc].cant_rodeos.add(a.rodeos?.id);
@@ -275,7 +297,7 @@ router.get('/por-club', async (req, res) => {
         const conBonos     = await agregarBonos(asignaciones);
 
         const mapa = {};
-        for (const a of conBonos) {
+        for (const a of conBonos.filter(esPagable)) {
             const club = a.rodeos?.club || 'Sin club';
             const asoc = a.rodeos?.asociacion || '—';
             const key  = club + '|' + asoc;
@@ -308,7 +330,7 @@ router.get('/por-tipo-rodeo', async (req, res) => {
         const conBonos     = await agregarBonos(asignaciones);
 
         const mapa = {};
-        for (const a of conBonos) {
+        for (const a of conBonos.filter(esPagable)) {
             const tipo = a.rodeos?.tipo_rodeo_nombre || '—';
             if (!mapa[tipo]) mapa[tipo] = { tipo_rodeo: tipo, cant_rodeos: new Set(), cant_jurados: 0, total_pago_base: 0, total_bono_aprobado: 0 };
             mapa[tipo].cant_rodeos.add(a.rodeos?.id);
@@ -358,15 +380,19 @@ router.get('/detalle-asociacion', async (req, res) => {
                     total_bono_aprobado: 0
                 };
             }
+            const pagable = esPagable(a);
             rodeoMap[rid].personas.push({
                 nombre:    a.usuarios_pagados?.nombre_completo || a.nombre_importado || '—',
                 tipo:      a.tipo_persona,
                 categoria: a.categoria_aplicada,
-                pago_base: a.pago_base_calculado || 0,
-                bono:      a.bono_aprobado || 0
+                pago_base: pagable ? (a.pago_base_calculado || 0) : 0,
+                bono:      pagable ? (a.bono_aprobado || 0) : 0,
+                excluido:  !pagable
             });
-            rodeoMap[rid].total_pago_base     += (a.pago_base_calculado || 0);
-            rodeoMap[rid].total_bono_aprobado += (a.bono_aprobado || 0);
+            if (pagable) {
+                rodeoMap[rid].total_pago_base     += (a.pago_base_calculado || 0);
+                rodeoMap[rid].total_bono_aprobado += (a.bono_aprobado || 0);
+            }
         }
 
         const data = Object.values(rodeoMap)
@@ -409,8 +435,8 @@ router.get('/por-categoria-rodeo', async (req, res) => {
             const esRechazada = a.estado_designacion === 'rechazado';
             const cat  = a.rodeos?.categoria_rodeo_nombre || 'Sin categoría';
             if (!mapa[cat]) mapa[cat] = { categoria: cat, cant_rodeos: new Set(), cant_asignaciones: 0, total_pago_base: 0, total_bono_aprobado: 0 };
-            mapa[cat].cant_rodeos.add(a.rodeos?.id);
             if (!esRechazada) {
+                mapa[cat].cant_rodeos.add(a.rodeos?.id);
                 mapa[cat].cant_asignaciones++;
                 mapa[cat].total_pago_base     += (a.pago_base_calculado || 0);
                 mapa[cat].total_bono_aprobado += (a.bono_aprobado || 0);
@@ -445,29 +471,33 @@ router.get('/categorias-rodeo/lista', async (req, res) => {
 // GET /api/admin/reportes/bonos-por-persona
 // Listado de bonos filtrable por persona, tipo, asociación, fecha, estado
 // ══════════════════════════════════════════════════════════════
+// Release 4 (2026-12-07): asignaciones del filtro paginadas; bonos por lotes
+// (o paginados sin filtro) y su asignación/rodeo cargados aparte por lotes —
+// antes: `.in('asignacion_id', todas las asignaciones del período)` → HTTP
+// 500 con el año 2026, y la lectura de bonos sin paginar (corte en 1000).
+// Mismos filtros, mismas columnas (misma forma de respuesta) y mismos totales.
 router.get('/bonos-por-persona', async (req, res) => {
     try {
         const { tipo_persona, usuario_pagado_id, asociacion, fecha_desde, fecha_hasta, estado_bono } = req.query;
+        const conPrefijo = async (p, prom) => { try { return await prom; } catch (e) { throw new Error(p + ': ' + e.message); } };
 
-        // Pre-query asignaciones si se necesita filtrar por tipo/asociación/fecha
         const needsAsigFilter = tipo_persona || asociacion || fecha_desde || fecha_hasta;
         let asigIds = null;
-
         if (needsAsigFilter) {
-            let sq = supabase
-                .from('asignaciones')
-                .select('id, rodeos!inner(asociacion, fecha)')
-                .eq('estado', 'activo');
-            if (tipo_persona) sq = sq.eq('tipo_persona', tipo_persona);
-            if (asociacion)   sq = sq.ilike('rodeos.asociacion', `%${asociacion}%`);
-            if (fecha_desde)  sq = sq.gte('rodeos.fecha', fecha_desde);
-            if (fecha_hasta)  sq = sq.lte('rodeos.fecha', fecha_hasta);
-            const { data: asigs, error: errAsig } = await sq;
-            if (errAsig) throw new Error('Error filtrando asignaciones: ' + errAsig.message);
-            asigIds = (asigs || []).map(a => a.id);
+            const asigs = await conPrefijo('Error filtrando asignaciones', seleccionarPaginado({
+                construirConsulta: (opc) => {
+                    let sq = supabase.from('asignaciones').select('id, rodeos!inner(asociacion, fecha)', opc).eq('estado', 'activo');
+                    if (tipo_persona) sq = sq.eq('tipo_persona', tipo_persona);
+                    if (asociacion)   sq = sq.ilike('rodeos.asociacion', `%${asociacion}%`);
+                    if (fecha_desde)  sq = sq.gte('rodeos.fecha', fecha_desde);
+                    if (fecha_hasta)  sq = sq.lte('rodeos.fecha', fecha_hasta);
+                    return sq;
+                },
+                ordenarPor: 'id'
+            }));
+            asigIds = asigs.map(a => a.id);
         }
 
-        // Sin resultados en pre-query → respuesta vacía
         if (asigIds !== null && asigIds.length === 0) {
             return res.json({
                 data: [],
@@ -476,28 +506,45 @@ router.get('/bonos-por-persona', async (req, res) => {
             });
         }
 
-        let q = supabase
-            .from('bonos_solicitados')
-            .select(`
-                id, estado, monto_solicitado, monto_aprobado, distancia_declarada,
-                created_at, observacion_admin,
-                usuarios_pagados(id, codigo_interno, nombre_completo, rut, tipo_persona, categoria),
-                asignaciones!inner(
-                    id, tipo_persona,
-                    rodeos!inner(id, club, asociacion, fecha, tipo_rodeo_nombre)
-                )
-            `);
+        const construirBonos = (opc) => {
+            let q = supabase.from('bonos_solicitados')
+                .select('id, estado, monto_solicitado, monto_aprobado, distancia_declarada, created_at, observacion_admin, asignacion_id, usuario_pagado_id, usuarios_pagados(id, codigo_interno, nombre_completo, rut, tipo_persona, categoria)', opc);
+            if (estado_bono)       q = q.eq('estado', estado_bono);
+            if (usuario_pagado_id) q = q.eq('usuario_pagado_id', usuario_pagado_id);
+            return q;
+        };
+        const filasBonos = await conPrefijo('bonos_solicitados', asigIds !== null
+            ? seleccionarPorLotes({ construirConsulta: construirBonos, columna: 'asignacion_id', ids: asigIds, ordenarPor: 'id' })
+            : seleccionarPaginado({ construirConsulta: construirBonos, ordenarPor: 'id' }));
 
-        if (estado_bono)        q = q.eq('estado', estado_bono);
-        if (usuario_pagado_id)  q = q.eq('usuario_pagado_id', usuario_pagado_id);
-        if (asigIds !== null)   q = q.in('asignacion_id', asigIds);
+        // Asignación y rodeo de cada bono (antes: embebidos con !inner — un bono
+        // sin asignación o sin rodeo no se lista, igual que antes).
+        const idsAsig = [...new Set(filasBonos.map(b => b.asignacion_id).filter(Boolean))];
+        const asigsBono = idsAsig.length ? await conPrefijo('asignaciones', seleccionarPorLotes({
+            construirConsulta: (opc) => supabase.from('asignaciones').select('id, tipo_persona, rodeo_id, estado_designacion', opc),
+            columna: 'id', ids: idsAsig, ordenarPor: 'id'
+        })) : [];
+        const idsRodeo = [...new Set(asigsBono.map(a => a.rodeo_id).filter(Boolean))];
+        const rodeosBono = idsRodeo.length ? await conPrefijo('rodeos', seleccionarPorLotes({
+            construirConsulta: (opc) => supabase.from('rodeos').select('id, club, asociacion, fecha, tipo_rodeo_nombre', opc),
+            columna: 'id', ids: idsRodeo, ordenarPor: 'id'
+        })) : [];
+        const rodeoPorId = new Map(rodeosBono.map(x => [x.id, x]));
+        const asigPorId = new Map(asigsBono.map(a => [a.id, a]));
 
-        q = q.order('created_at', { ascending: false });
+        const bonos = filasBonos
+            .map(b => {
+                const a = asigPorId.get(b.asignacion_id);
+                const rd = a ? rodeoPorId.get(a.rodeo_id) : null;
+                if (!a || !rd) return null;
+                if (!esPagable(a)) return null;   // decisión 2026-12-07: bonos de designaciones rechazadas no se informan como pagables
+                const { asignacion_id, usuario_pagado_id: _u, ...resto } = b;
+                return { ...resto, asignaciones: { id: a.id, tipo_persona: a.tipo_persona, rodeos: rd } };
+            })
+            .filter(Boolean)
+            // Orden: más recientes primero (como antes), id como desempate estable.
+            .sort((x, y) => String(y.created_at || '').localeCompare(String(x.created_at || '')) || (String(x.id) < String(y.id) ? -1 : 1));
 
-        const { data, error } = await q;
-        if (error) throw new Error(error.message);
-
-        const bonos = data || [];
         const aprobados = bonos.filter(b => ['aprobado', 'modificado'].includes(b.estado));
         const pendientes = bonos.filter(b => b.estado === 'pendiente');
         const rechazados = bonos.filter(b => b.estado === 'rechazado');
@@ -549,84 +596,23 @@ router.patch('/categorias-rodeo/:id', async (req, res) => {
 
 // GET /api/admin/reportes/evaluaciones
 // Filtros: temporada (año), asociacion (string), estado
+// Release 4 (2026-12-07): misma carga completa que la exportación CSV
+// (services/reportesEvaluacionTecnicaExport.js). Antes: `.in('rodeo_id', todos
+// los rodeos del año)` → HTTP 500 con el año 2026, y casos/asignaciones con
+// errores ignorados (contadores en 0).
 router.get('/evaluaciones', async (req, res) => {
     try {
         const { temporada, asociacion, estado } = req.query;
+        const { evaluaciones, rodeoMap, casosPorEval, juradosPorRodeo } =
+            await cargarDatosExportEvaluaciones({ temporada, asociacion, estado });
 
-        let rodeosQuery = supabase.from('rodeos').select('id, club, asociacion, fecha, tipo_rodeo_nombre');
-        if (temporada) {
-            const anio = parseInt(temporada);
-            if (!isNaN(anio)) {
-                rodeosQuery = rodeosQuery
-                    .gte('fecha', `${anio}-01-01`)
-                    .lte('fecha', `${anio}-12-31`);
-            }
-        }
-        if (asociacion) rodeosQuery = rodeosQuery.ilike('asociacion', `%${asociacion}%`);
-
-        const { data: rodeos, error: rErr } = await rodeosQuery;
-        if (rErr) throw new Error(rErr.message);
-
-        const rodeoIds = (rodeos || []).map(r => r.id);
-        if (rodeoIds.length === 0) return res.json([]);
-
-        const rodeoMap = {};
-        (rodeos || []).forEach(r => { rodeoMap[r.id] = r; });
-
-        let evQuery = supabase
-            .from('evaluaciones')
-            .select('id, rodeo_id, estado, nota_final, puntaje_final, created_at, fecha_decision_jefe, analista_id')
-            .in('rodeo_id', rodeoIds)
-            .eq('es_historica_importacion', false)          // los registros históricos (solo Casos por WhatsApp) no son evaluaciones deportivas
-            .order('created_at', { ascending: false });
-
-        if (estado) evQuery = evQuery.eq('estado', estado);
-
-        const { data: evs, error: eErr } = await evQuery;
-        if (eErr) throw new Error(eErr.message);
-        if (!evs || evs.length === 0) return res.json([]);
-
-        const evIds = evs.map(e => e.id);
-
-        // Estadísticas de casos por evaluacion
-        const { data: todosLosCasos } = await supabase
-            .from('evaluacion_casos')
-            .select('evaluacion_id, resolucion_final, decision_analista, estado, descuento_puntos')
-            .in('evaluacion_id', evIds);
-
-        // Contar jurados por rodeo
-        const { data: todasAsigs } = await supabase
-            .from('asignaciones')
-            .select('id, rodeo_id, usuarios_pagados!inner(tipo_persona)')
-            .in('rodeo_id', rodeoIds)
-            .eq('estado', 'activo')
-            .neq('estado_designacion', 'rechazado')
-            .eq('tipo_persona', 'jurado'); // función con la que participó en ESA designación (no la vigente)
-
-        const juradosPorRodeo = {};
-        (todasAsigs || []).forEach(a => {
-            juradosPorRodeo[a.rodeo_id] = (juradosPorRodeo[a.rodeo_id] || 0) + 1;
-        });
-
-        const resultado = evs.map(ev => {
-            const casos = (todosLosCasos || []).filter(c => c.evaluacion_id === ev.id);
-            const casos_total        = casos.length;
-            const casos_sin_descuento = casos.filter(c => c.resolucion_final === 'sin_descuento').length;
-            const casos_faltas        = casos.filter(c =>
-                ['interpretativa_confirmada', 'reglamentaria_confirmada', 'apelacion_rechazada'].includes(c.resolucion_final)
-            ).length;
-            const casos_derivados     = casos.filter(c =>
-                c.estado === 'derivado_comision' || c.decision_analista === 'derivar_comision'
-            ).length;
-
-            const jurados_count = juradosPorRodeo[ev.rodeo_id] || 0;
-
+        const resultado = evaluaciones.map(ev => {
+            const casos = casosPorEval[ev.id] || [];
             let tiempo_resolucion_dias = null;
             if (ev.fecha_decision_jefe) {
                 const ms = new Date(ev.fecha_decision_jefe) - new Date(ev.created_at);
                 tiempo_resolucion_dias = Math.round(ms / 86400000);
             }
-
             return {
                 id:                    ev.id,
                 estado:                ev.estado,
@@ -635,18 +621,17 @@ router.get('/evaluaciones', async (req, res) => {
                 created_at:            ev.created_at,
                 fecha_decision_jefe:   ev.fecha_decision_jefe,
                 tiempo_resolucion_dias,
-                casos_total,
-                casos_sin_descuento,
-                casos_faltas,
-                casos_derivados,
-                jurados_count,
-                rodeo: rodeoMap[ev.rodeo_id] || null
+                casos_total:           casos.length,
+                casos_sin_descuento:   casos.filter(c => c.resolucion_final === 'sin_descuento').length,
+                casos_faltas:          casos.filter(c => ['interpretativa_confirmada', 'reglamentaria_confirmada', 'apelacion_rechazada'].includes(c.resolucion_final)).length,
+                casos_derivados:       casos.filter(c => c.estado === 'derivado_comision' || c.decision_analista === 'derivar_comision').length,
+                jurados_count:         juradosPorRodeo[ev.rodeo_id] || 0,
+                rodeo:                 rodeoMap[ev.rodeo_id] || null
             };
         });
-
         res.json(resultado);
     } catch (err) {
-        res.status(500).json({ error: err.message });
+        res.status(500).json({ error: 'No se pudo cargar el reporte de evaluaciones: ' + err.message });
     }
 });
 
@@ -692,76 +677,32 @@ router.get('/evaluaciones/exportar', async (req, res) => {
 
 // GET /api/admin/reportes/jurados
 // Filtros: temporada (año), asociacion
+// Release 4 (2026-12-07): misma carga completa que la exportación CSV. Antes:
+// `.in('rodeo_id', …)` → HTTP 500 con el año 2026 y respuestas acepta/rechaza
+// con el error ignorado. `usuario.categoria` sigue siendo la categoría
+// ACTUAL (sin cambio de significado en pantalla); `categoria_aplicada` es la
+// histórica de la designación (la del CSV) — campo adicional.
 router.get('/jurados', async (req, res) => {
     try {
         const { temporada, asociacion, jurado } = req.query;
-
-        let rodeosQuery = supabase.from('rodeos').select('id, club, asociacion, fecha');
-        if (temporada) {
-            const anio = parseInt(temporada);
-            if (!isNaN(anio)) rodeosQuery = rodeosQuery.gte('fecha', `${anio}-01-01`).lte('fecha', `${anio}-12-31`);
-        }
-        if (asociacion) rodeosQuery = rodeosQuery.ilike('asociacion', `%${asociacion}%`);
-
-        const { data: rodeos, error: rErr } = await rodeosQuery;
-        if (rErr) throw new Error(rErr.message);
-
-        const rodeoIds = (rodeos || []).map(r => r.id);
-        if (rodeoIds.length === 0) return res.json([]);
-
-        const rodeoMap = {};
-        (rodeos || []).forEach(r => { rodeoMap[r.id] = r; });
-
-        // Asignaciones de jurados con notas
-        const { data: asigs, error: aErr } = await supabase
-            .from('asignaciones')
-            .select(`
-                id, rodeo_id,
-                usuario:usuarios_pagados(id, nombre_completo, rut, categoria),
-                nota:notas_rodeo(nota, puntaje_evaluacion, calificacion_cualitativa, fuente, evaluacion_id)
-            `)
-            .in('rodeo_id', rodeoIds)
-            .eq('estado', 'activo')
-            .neq('estado_designacion', 'rechazado')
-            .eq('tipo_persona', 'jurado'); // función con la que participó en ESA designación (no la vigente)
-
-        if (aErr) throw new Error(aErr.message);
-
-        // Contar respuestas acepta/rechaza por asignación en evaluaciones técnicas
-        const asigIds = (asigs || []).map(a => a.id);
-        const { data: respuestas } = await supabase
-            .from('evaluacion_respuestas_jurado')
-            .select('asignacion_id, decision')
-            .in('asignacion_id', asigIds);
-
-        const respMap = {};
-        (respuestas || []).forEach(r => {
-            if (!respMap[r.asignacion_id]) respMap[r.asignacion_id] = { acepta: 0, rechaza: 0 };
-            respMap[r.asignacion_id][r.decision] = (respMap[r.asignacion_id][r.decision] || 0) + 1;
-        });
-
-        const resultado = (asigs || [])
-            .filter(a => a.usuario)
-            .filter(a => !jurado || (a.usuario.nombre_completo || '').toLowerCase().includes(jurado.toLowerCase()))
-            .map(a => {
-                const nota = Array.isArray(a.nota) ? a.nota[0] : a.nota;
-                const resp = respMap[a.id] || { acepta: 0, rechaza: 0 };
-                return {
-                    asignacion_id:         a.id,
-                    usuario:               a.usuario,
-                    rodeo:                 rodeoMap[a.rodeo_id] || null,
-                    nota:                  nota?.nota ?? null,
-                    puntaje_evaluacion:    nota?.puntaje_evaluacion ?? null,
-                    calificacion_cualitativa: nota?.calificacion_cualitativa ?? null,
-                    fuente:                nota?.fuente ?? null,
-                    acepta_count:          resp.acepta,
-                    rechaza_count:         resp.rechaza
-                };
-            });
-
+        const filas = await cargarDatosExportJurados({ temporada, asociacion });
+        const resultado = filas
+            .filter(f => !jurado || (f.usuario.nombre_completo || '').toLowerCase().includes(String(jurado).toLowerCase()))
+            .map(f => ({
+                asignacion_id:            f.asignacion_id,
+                usuario:                  { id: f.usuario.id, nombre_completo: f.usuario.nombre_completo, rut: f.usuario.rut, categoria: f.usuario.categoria },
+                categoria_aplicada:       f.categoria_aplicada,
+                rodeo:                    f.rodeo,
+                nota:                     f.nota?.nota ?? null,
+                puntaje_evaluacion:       f.nota?.puntaje_evaluacion ?? null,
+                calificacion_cualitativa: f.nota?.calificacion_cualitativa ?? null,
+                fuente:                   f.nota?.fuente ?? null,
+                acepta_count:             f.respuestas.acepta,
+                rechaza_count:            f.respuestas.rechaza
+            }));
         res.json(resultado);
     } catch (err) {
-        res.status(500).json({ error: err.message });
+        res.status(500).json({ error: 'No se pudo cargar el reporte de jurados: ' + err.message });
     }
 });
 

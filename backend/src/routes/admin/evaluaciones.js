@@ -7,6 +7,7 @@ const { mensajeErrorComision } = require('../../services/erroresComision');
 const { resumenComisionPorEvaluacion, filtroEvaluacionesPorComision } = require('../../services/revisionesComision');
 const { normalizarCasosWhatsapp, normalizarDesgloseWhatsapp, validarSumaDesglose } = require('../../services/casosWhatsapp');
 const { cargarConfiguracion, crearEvaluacion } = require('../../services/evaluacionCreacion');
+const { seleccionarPorLotes, seleccionarPaginado } = require('../../services/consultaPorLotes');
 
 // ─── Listado de Análisis de Casos (pantalla y exportación) ────────────────
 // Una sola función para ambos: la exportación Excel respeta EXACTAMENTE los
@@ -17,48 +18,69 @@ const { cargarConfiguracion, crearEvaluacion } = require('../../services/evaluac
 //   resolucion           = error|acierto  (al menos una decisión con ese valor)
 // paginar=false → todas las filas que cumplen (por lotes, sin el tope de 1000
 // filas de PostgREST), sin paginar.
+// Release 4 (2026-12-07): antes, el filtro de fechas pedía
+// `.in('rodeo_id', todos los rodeos del período)` (HTTP 500 con el año 2026);
+// la búsqueda libre armaba `or(rodeo_id.in.(…))` sin límite y sus
+// pre-consultas ignoraban errores y no paginaban; el filtro "estado de
+// respuesta" solo miraba las 300 evaluaciones más recientes (resultado
+// incompleto en silencio) y el enriquecimiento (casos, jurados, ciclos,
+// respuestas) ignoraba sus errores. Ahora:
+//   1. pre-consultas completas (paginadas) y con errores explícitos;
+//   2. candidatas = TODAS las evaluaciones que cumplen los filtros simples
+//      (paginadas, columnas mínimas); filtros de listas en memoria;
+//   3. orden único: created_at desc, id asc;
+//   4. datos y enriquecimiento por lotes, solo de la página (o de todas las
+//      candidatas si hay filtro de respuesta o es la exportación).
+// Mismos filtros, mismas reglas y misma forma de respuesta.
 async function listarEvaluaciones(q, { paginar = true } = {}) {
     const {
         estado, analista_id, buscar, respuesta_estado, fecha_desde, fecha_hasta, page = 1, limit = 20,
         resultados_alterados, derivado_comision, estado_comision, resolucion
     } = q;
     const offset = (parseInt(page) - 1) * parseInt(limit);
+    const leer = async (prefijo, construirConsulta) => {
+        try { return await seleccionarPaginado({ construirConsulta, ordenarPor: 'id' }); }
+        catch (e) { throw new Error(prefijo + ': ' + e.message); }
+    };
+    const leerLotes = async (prefijo, construirConsulta, columna, ids) => {
+        if (ids.length === 0) return [];
+        try { return await seleccionarPorLotes({ construirConsulta, columna, ids, ordenarPor: 'id' }); }
+        catch (e) { throw new Error(prefijo + ': ' + e.message); }
+    };
 
-    // Pre-queries para búsqueda textual cruzada
-    let rodeoIdsFiltro   = null;
-    let analistaIdsFiltro = null;
-
+    // ── 1. Pre-consultas (búsqueda textual cruzada, fechas, Comisión) ──────
+    let filtroBuscar = null;
     if (buscar) {
         const b = buscar.trim();
-        const [{ data: rodeosMatch }, { data: analistasMatch }, { data: juraAsigs }] = await Promise.all([
-            supabase.from('rodeos')
-                .select('id')
-                .or(`club.ilike.%${b}%,asociacion.ilike.%${b}%`),
-            supabase.from('administradores')
-                .select('id')
-                .ilike('nombre_completo', `%${b}%`),
-            supabase.from('asignaciones')
-                .select('rodeo_id, usuarios_pagados!inner(nombre_completo)')
+        const [rodeosMatch, analistasMatch, juraAsigs] = await Promise.all([
+            leer('búsqueda (rodeos)', (opc) => supabase.from('rodeos').select('id', opc).or(`club.ilike.%${b}%,asociacion.ilike.%${b}%`)),
+            leer('búsqueda (analistas)', (opc) => supabase.from('administradores').select('id', opc).ilike('nombre_completo', `%${b}%`)),
+            leer('búsqueda (jurados)', (opc) => supabase.from('asignaciones')
+                .select('id, rodeo_id, usuarios_pagados!inner(nombre_completo)', opc)
                 .eq('tipo_persona', 'jurado')
                 .eq('estado', 'activo')
-                .ilike('usuarios_pagados.nombre_completo', `%${b}%`)
+                .ilike('usuarios_pagados.nombre_completo', `%${b}%`))
         ]);
-
-        const rodeoIdsTexto    = (rodeosMatch   || []).map(r => r.id);
-        const juradoRodeoIds   = (juraAsigs     || []).map(a => a.rodeo_id);
-        rodeoIdsFiltro   = [...new Set([...rodeoIdsTexto, ...juradoRodeoIds])];
-        analistaIdsFiltro = (analistasMatch || []).map(a => a.id);
+        const rodeoIdsFiltro = new Set([...rodeosMatch.map(r => r.id), ...juraAsigs.map(a => a.rodeo_id)]);
+        const analistaIdsFiltro = new Set(analistasMatch.map(a => a.id));
+        // estado exact match si el término coincide
+        const estadoMatch = ['borrador','en_proceso','pendiente_comision','pendiente_aprobacion','devuelto','aprobado','publicado','cerrado']
+            .find(e => e.includes(b.toLowerCase()));
+        if (rodeoIdsFiltro.size === 0 && analistaIdsFiltro.size === 0 && !estadoMatch) return { evaluaciones: [], total: 0 };
+        filtroBuscar = (ev) => rodeoIdsFiltro.has(ev.rodeo_id) || analistaIdsFiltro.has(ev.analista_id) || (!!estadoMatch && ev.estado === estadoMatch);
     }
 
     // Filtro por rango de fecha del rodeo
     let rodeoIdsFecha = null;
     if (fecha_desde || fecha_hasta) {
-        let fq = supabase.from('rodeos').select('id');
-        if (fecha_desde) fq = fq.gte('fecha', fecha_desde);
-        if (fecha_hasta) fq = fq.lte('fecha', fecha_hasta);
-        const { data: rodeosF } = await fq;
-        rodeoIdsFecha = (rodeosF || []).map(r => r.id);
-        if (rodeoIdsFecha.length === 0) return { evaluaciones: [], total: 0 };
+        const rodeosF = await leer('filtro de fecha (rodeos)', (opc) => {
+            let fq = supabase.from('rodeos').select('id', opc);
+            if (fecha_desde) fq = fq.gte('fecha', fecha_desde);
+            if (fecha_hasta) fq = fq.lte('fecha', fecha_hasta);
+            return fq;
+        });
+        if (rodeosF.length === 0) return { evaluaciones: [], total: 0 };
+        rodeoIdsFecha = new Set(rodeosF.map(r => r.id));
     }
 
     // Filtros de Comisión (migración 103) → ids a incluir/excluir.
@@ -68,97 +90,62 @@ async function listarEvaluaciones(q, { paginar = true } = {}) {
         resolucion: ['error', 'acierto'].includes(resolucion) ? resolucion : null
     });
     if (filtroComision.incluir && filtroComision.incluir.length === 0) return { evaluaciones: [], total: 0 };
+    const incluirCom = filtroComision.incluir ? new Set(filtroComision.incluir) : null;
+    const excluirCom = new Set(filtroComision.excluir || []);
 
-    // Búsqueda textual (OR) — se arma una vez y se reutiliza en cada lote.
-    let orBuscar = null;
-    if (buscar) {
-        const b = buscar.trim();
-        const orParts = [];
-        if (rodeoIdsFiltro && rodeoIdsFiltro.length > 0)
-            orParts.push(`rodeo_id.in.(${rodeoIdsFiltro.join(',')})`);
-        if (analistaIdsFiltro && analistaIdsFiltro.length > 0)
-            orParts.push(`analista_id.in.(${analistaIdsFiltro.join(',')})`);
-        // estado exact match si el término coincide
-        const estadoMatch = ['borrador','en_proceso','pendiente_comision','pendiente_aprobacion','devuelto','aprobado','publicado','cerrado']
-            .find(e => e.includes(b.toLowerCase()));
-        if (estadoMatch) orParts.push(`estado.eq.${estadoMatch}`);
-        if (orParts.length > 0) orBuscar = orParts.join(',');
-        else return { evaluaciones: [], total: 0 };
-    }
-
-    // Cuando hay filtro por respuesta_estado, cargamos un lote amplio y filtramos en memoria
-    const hasRespFiltro = !!respuesta_estado;
-
-    const construir = () => {
-        let query = supabase
-            .from('evaluaciones')
-            .select(`
-                id, estado, created_at, analista_id, rodeo_id, nota_final, resultados_alterados,
-                rodeo:rodeos(id, club, fecha, asociacion),
-                analista:analista_id(id, nombre_completo)
-            `, { count: 'exact' })
-            .order('created_at', { ascending: false })
+    // ── 2. Candidatas (filtros simples en la base, listas en memoria) ──────
+    const base = await leer('evaluaciones', (opc) => {
+        let query = supabase.from('evaluaciones')
+            .select('id, rodeo_id, analista_id, estado, created_at', opc)
             .eq('anulada', false)
             .eq('es_historica_importacion', false);       // el listado operativo no incluye los registros históricos (solo Casos por WhatsApp)
-
-        if (estado)             query = query.eq('estado', estado);
-        if (analista_id)        query = query.eq('analista_id', analista_id);
-        if (rodeoIdsFecha !== null) query = query.in('rodeo_id', rodeoIdsFecha);
+        if (estado)      query = query.eq('estado', estado);
+        if (analista_id) query = query.eq('analista_id', analista_id);
         if (resultados_alterados === 'si') query = query.eq('resultados_alterados', true);
         if (resultados_alterados === 'no') query = query.eq('resultados_alterados', false);
-        if (filtroComision.incluir) query = query.in('id', filtroComision.incluir);
-        if (filtroComision.excluir && filtroComision.excluir.length > 0)
-            query = query.not('id', 'in', `(${filtroComision.excluir.join(',')})`);
-        if (orBuscar) query = query.or(orBuscar);
         return query;
-    };
+    });
+    const candidatas = base
+        .filter(ev => (!rodeoIdsFecha || rodeoIdsFecha.has(ev.rodeo_id))
+            && (!incluirCom || incluirCom.has(ev.id))
+            && !excluirCom.has(ev.id)
+            && (!filtroBuscar || filtroBuscar(ev)))
+        .sort((a, b) => String(b.created_at || '').localeCompare(String(a.created_at || '')) || (String(a.id) < String(b.id) ? -1 : String(a.id) > String(b.id) ? 1 : 0));
 
-    let data = [], count = 0;
-    if (paginar) {
-        const query = hasRespFiltro ? construir().limit(300) : construir().range(offset, offset + parseInt(limit) - 1);
-        const r = await query;
-        if (r.error) return { error: r.error };
-        data = r.data || []; count = r.count || 0;
-    } else {
-        const LOTE = 1000;
-        for (let desde = 0; ; desde += LOTE) {
-            const r = await construir().range(desde, desde + LOTE - 1);
-            if (r.error) return { error: r.error };
-            data.push(...(r.data || []));
-            count = r.count ?? data.length;
-            if (!r.data || r.data.length < LOTE) break;
-        }
-    }
+    // Cuando hay filtro por respuesta_estado se enriquecen TODAS las candidatas
+    // (antes solo las 300 más recientes) y se filtra en memoria.
+    const hasRespFiltro = !!respuesta_estado;
+    const objetivo = (hasRespFiltro || !paginar) ? candidatas : candidatas.slice(offset, offset + parseInt(limit));
+    if (objetivo.length === 0) return { evaluaciones: [], total: hasRespFiltro ? 0 : candidatas.length };
 
-    const evaluaciones = data || [];
-    if (evaluaciones.length === 0) {
-        return { evaluaciones: [], total: count || 0 };
-    }
+    // ── 3. Datos completos de las evaluaciones objetivo ────────────────────
+    const evalIds  = objetivo.map(e => e.id);
+    const filasEv = await leerLotes('evaluaciones (detalle)', (opc) => supabase.from('evaluaciones')
+        .select('id, estado, created_at, analista_id, rodeo_id, nota_final, resultados_alterados', opc), 'id', evalIds);
+    const evPorId = new Map(filasEv.map(e => [e.id, e]));
+    const rodeoIds = [...new Set(objetivo.map(e => e.rodeo_id).filter(Boolean))];
+    const analistaIds = [...new Set(objetivo.map(e => e.analista_id).filter(Boolean))];
 
-    const evalIds  = evaluaciones.map(e => e.id);
-    const rodeoIds = [...new Set(evaluaciones.map(e => e.rodeo_id))];
-
-    const [{ data: casos }, { data: asigs }, { data: ciclosData }, comisionPorEval] = await Promise.all([
-        supabase
-            .from('evaluacion_casos')
-            .select('evaluacion_id, tipo_caso')
-            .in('evaluacion_id', evalIds),
-        supabase
-            .from('asignaciones')
-            .select('id, rodeo_id, estado_designacion, nombre_importado, usuarios_pagados(id, nombre_completo, categoria)')
-            .in('rodeo_id', rodeoIds)
+    const [rodeosEv, analistasEv, casos, asigs, ciclosData, comisionPorEval] = await Promise.all([
+        leerLotes('rodeos', (opc) => supabase.from('rodeos').select('id, club, fecha, asociacion', opc), 'id', rodeoIds),
+        leerLotes('administradores', (opc) => supabase.from('administradores').select('id, nombre_completo', opc), 'id', analistaIds),
+        leerLotes('evaluacion_casos', (opc) => supabase.from('evaluacion_casos').select('id, evaluacion_id, tipo_caso', opc), 'evaluacion_id', evalIds),
+        leerLotes('asignaciones', (opc) => supabase.from('asignaciones')
+            .select('id, rodeo_id, estado_designacion, nombre_importado, usuarios_pagados(id, nombre_completo, categoria)', opc)
             .eq('tipo_persona', 'jurado')
-            .eq('estado', 'activo'),
-        supabase
-            .from('evaluacion_ciclos')
-            .select('id, evaluacion_id, numero_ciclo, estado, fecha_limite_respuesta, notificacion_enviada_at')
-            .in('evaluacion_id', evalIds)
-            .order('numero_ciclo'),
+            .eq('estado', 'activo'), 'rodeo_id', rodeoIds),
+        leerLotes('evaluacion_ciclos', (opc) => supabase.from('evaluacion_ciclos')
+            .select('id, evaluacion_id, numero_ciclo, estado, fecha_limite_respuesta, notificacion_enviada_at', opc), 'evaluacion_id', evalIds),
         resumenComisionPorEvaluacion(evalIds)
     ]);
+    const rodeoPorId = new Map(rodeosEv.map(r => [r.id, r]));
+    const analistaPorId = new Map(analistasEv.map(a => [a.id, a]));
+    // Mismo orden que antes dentro de cada rodeo/evaluación (estable por id).
+    asigs.sort((a, b) => (String(a.id) < String(b.id) ? -1 : 1));
+    ciclosData.sort((a, b) => (a.numero_ciclo - b.numero_ciclo) || (String(a.id) < String(b.id) ? -1 : 1));
 
     const casosPorEval = {};
-    for (const c of (casos || [])) {
+    for (const c of casos) {
         if (!casosPorEval[c.evaluacion_id]) casosPorEval[c.evaluacion_id] = { reglamentarias: 0, interpretativas: 0, informativos: 0 };
         if (c.tipo_caso === 'reglamentaria')  casosPorEval[c.evaluacion_id].reglamentarias++;
         if (c.tipo_caso === 'interpretativa') casosPorEval[c.evaluacion_id].interpretativas++;
@@ -169,7 +156,7 @@ async function listarEvaluaciones(q, { paginar = true } = {}) {
     }
 
     const juradosPorRodeo = {};
-    for (const a of (asigs || [])) {
+    for (const a of asigs) {
         if (a.estado_designacion === 'rechazado') continue;
         if (!juradosPorRodeo[a.rodeo_id]) juradosPorRodeo[a.rodeo_id] = [];
         const nombre_completo = a.usuarios_pagados?.nombre_completo || a.nombre_importado;
@@ -183,36 +170,26 @@ async function listarEvaluaciones(q, { paginar = true } = {}) {
     }
 
     const ciclosPorEval = {};
-    for (const c of (ciclosData || [])) {
+    for (const c of ciclosData) {
         if (!ciclosPorEval[c.evaluacion_id]) ciclosPorEval[c.evaluacion_id] = {};
         ciclosPorEval[c.evaluacion_id][c.numero_ciclo] = c;
     }
 
     // Batch: stats de respuestas por ciclo
-    const cicloIds = (ciclosData || []).map(c => c.id);
+    const cicloIds = ciclosData.map(c => c.id);
     const respStatsPorCiclo = {};
-
     if (cicloIds.length > 0) {
-        const { data: casosCiclos } = await supabase
-            .from('evaluacion_casos')
-            .select('id, ciclo_id')
-            .in('ciclo_id', cicloIds);
-
-        if (casosCiclos && casosCiclos.length > 0) {
-            const casoIdsLista = casosCiclos.map(c => c.id);
+        const casosCiclos = await leerLotes('evaluacion_casos (ciclos)', (opc) => supabase.from('evaluacion_casos').select('id, ciclo_id', opc), 'ciclo_id', cicloIds);
+        if (casosCiclos.length > 0) {
             const casoToCiclo  = {};
             for (const c of casosCiclos) casoToCiclo[c.id] = c.ciclo_id;
-
-            const { data: respList } = await supabase
-                .from('evaluacion_respuestas_jurado')
-                .select('caso_id, decision, asignacion_id')
-                .in('caso_id', casoIdsLista);
-
+            const respList = await leerLotes('evaluacion_respuestas_jurado', (opc) => supabase.from('evaluacion_respuestas_jurado')
+                .select('id, caso_id, decision, asignacion_id', opc), 'caso_id', casosCiclos.map(c => c.id));
             for (const c of casosCiclos) {
                 if (!respStatsPorCiclo[c.ciclo_id])
                     respStatsPorCiclo[c.ciclo_id] = { asignaciones: new Set(), tiene_rechazos: false };
             }
-            for (const r of (respList || [])) {
+            for (const r of respList) {
                 const cid = casoToCiclo[r.caso_id];
                 if (!cid) continue;
                 if (!respStatsPorCiclo[cid]) respStatsPorCiclo[cid] = { asignaciones: new Set(), tiene_rechazos: false };
@@ -233,10 +210,16 @@ async function listarEvaluaciones(q, { paginar = true } = {}) {
         };
     };
 
-    let resultado = evaluaciones.map(ev => {
+    let resultado = objetivo.map(o => {
+        const ev = evPorId.get(o.id);
+        if (!ev) throw new Error('evaluaciones (detalle): no se recuperó la evaluación ' + o.id + '. Intenta nuevamente.');
+        const r = rodeoPorId.get(ev.rodeo_id);
+        const an = ev.analista_id ? analistaPorId.get(ev.analista_id) : null;
         const jurados = juradosPorRodeo[ev.rodeo_id] || [];
         return {
             ...ev,
+            rodeo: r ? { id: r.id, club: r.club, fecha: r.fecha, asociacion: r.asociacion } : null,
+            analista: an ? { id: an.id, nombre_completo: an.nombre_completo } : null,
             jurados,
             resumen_faltas: casosPorEval[ev.id] || null,
             ciclo1: enrichCiclo(ciclosPorEval[ev.id]?.[1], jurados),
@@ -267,11 +250,8 @@ async function listarEvaluaciones(q, { paginar = true } = {}) {
     }
 
     if (!paginar) return { evaluaciones: resultado, total: resultado.length };
-
-    const totalFinal = hasRespFiltro ? resultado.length : (count || 0);
-    const pageData   = hasRespFiltro ? resultado.slice(offset, offset + parseInt(limit)) : resultado;
-
-    return { evaluaciones: pageData, total: totalFinal };
+    if (hasRespFiltro) return { evaluaciones: resultado.slice(offset, offset + parseInt(limit)), total: resultado.length };
+    return { evaluaciones: resultado, total: candidatas.length };
 }
 
 // GET / — lista paginada con filtros, jurados y resumen de faltas

@@ -103,14 +103,20 @@ router.get('/detalle-jurado', async (req, res) => {
         const conBonos     = await agregarBonos(asignaciones);
         const porcentaje   = await obtenerRetencion();
 
+        // Decisión 2026-12-07: una designación rechazada se conserva como fila
+        // (historial) pero con montos en 0 — mismo criterio que la pantalla
+        // reportes/detalle-jurado y que el cálculo oficial.
         const filas = conBonos.map(a => {
-            const bruto     = (a.pago_base_calculado || 0) + (a.bono_aprobado || 0);
+            const rechazada = a.estado_designacion === 'rechazado';
+            const pagoBase  = rechazada ? 0 : (a.pago_base_calculado || 0);
+            const bonoAp    = rechazada ? 0 : (a.bono_aprobado || 0);
+            const bruto     = pagoBase + bonoAp;
             const retencion = Math.round(bruto * porcentaje / 100);
             return {
                 fecha: a.rodeos?.fecha, club: a.rodeos?.club, asociacion: a.rodeos?.asociacion,
                 tipo_rodeo: a.rodeos?.tipo_rodeo_nombre, duracion_dias: a.duracion_dias_aplicada,
-                categoria: a.categoria_aplicada, pago_base: a.pago_base_calculado,
-                bono_aprobado: a.bono_aprobado, estado_bono: a.ultimo_bono?.estado || null,
+                categoria: a.categoria_aplicada, pago_base: pagoBase,
+                bono_aprobado: bonoAp, estado_bono: a.ultimo_bono?.estado || null,
                 bruto, retencion_monto: retencion, liquido: bruto - retencion,
             };
         });
@@ -143,7 +149,7 @@ router.get('/agregado', async (req, res) => {
 
         if (tipo === 'asociacion') {
             const mapa = {};
-            for (const a of conBonos) {
+            for (const a of conBonos.filter(a => a.estado_designacion !== 'rechazado')) {   // decisión 2026-12-07: solo designaciones pagables
                 const k = a.rodeos?.asociacion || 'Sin asociación';
                 if (!mapa[k]) mapa[k] = { asociacion: k, cant_rodeos: new Set(), cant_jurados: 0, total_pago_base: 0, total_bono_aprobado: 0 };
                 mapa[k].cant_rodeos.add(a.rodeos?.id);
@@ -154,7 +160,7 @@ router.get('/agregado', async (req, res) => {
             datos = Object.values(mapa).map(d => ({ ...d, cant_rodeos: d.cant_rodeos.size, total_bruto: d.total_pago_base + d.total_bono_aprobado }));
         } else if (tipo === 'club') {
             const mapa = {};
-            for (const a of conBonos) {
+            for (const a of conBonos.filter(a => a.estado_designacion !== 'rechazado')) {   // decisión 2026-12-07: solo designaciones pagables
                 const k = (a.rodeos?.club || 'Sin club') + '|' + (a.rodeos?.asociacion || '');
                 if (!mapa[k]) mapa[k] = { club: a.rodeos?.club || 'Sin club', asociacion: a.rodeos?.asociacion || '—', cant_rodeos: new Set(), cant_jurados: 0, total_pago_base: 0, total_bono_aprobado: 0 };
                 mapa[k].cant_rodeos.add(a.rodeos?.id);
@@ -165,7 +171,7 @@ router.get('/agregado', async (req, res) => {
             datos = Object.values(mapa).map(d => ({ ...d, cant_rodeos: d.cant_rodeos.size, total_bruto: d.total_pago_base + d.total_bono_aprobado }));
         } else {
             const mapa = {};
-            for (const a of conBonos) {
+            for (const a of conBonos.filter(a => a.estado_designacion !== 'rechazado')) {   // decisión 2026-12-07: solo designaciones pagables
                 const k = a.rodeos?.tipo_rodeo_nombre || '—';
                 if (!mapa[k]) mapa[k] = { tipo_rodeo: k, cant_rodeos: new Set(), cant_jurados: 0, total_pago_base: 0, total_bono_aprobado: 0 };
                 mapa[k].cant_rodeos.add(a.rodeos?.id);
@@ -185,6 +191,7 @@ router.get('/agregado', async (req, res) => {
 // ── Helper interno: reutiliza funciones de reportes sin circular dep ──
 function _buildReportHelpers(supabase) {
     const { obtenerRetencion } = require('../../services/calculo');
+    const { seleccionarPorLotes, seleccionarPaginado } = require('../../services/consultaPorLotes');
 
     function buildRango(año, mes, fechaDesde, fechaHasta) {
         const añoNum = parseInt(año);
@@ -198,12 +205,13 @@ function _buildReportHelpers(supabase) {
 
     async function queryAsignaciones(filtros) {
         const { año, mes, fechaDesde, fechaHasta, usuario_pagado_id, categoria, asociacion, club, tipo_rodeo_id } = filtros;
+        const construir = (opc) => {
         let q = supabase.from('asignaciones').select(`
             id, tipo_persona, categoria_aplicada, valor_diario_aplicado,
-            duracion_dias_aplicada, pago_base_calculado, estado, nombre_importado,
+            duracion_dias_aplicada, pago_base_calculado, estado, estado_designacion, nombre_importado,
             usuarios_pagados(id, codigo_interno, nombre_completo, rut, categoria, tipo_persona),
             rodeos!inner(id, club, asociacion, fecha, tipo_rodeo_nombre, duracion_dias, tipo_rodeo_id)
-        `).eq('estado', 'activo');
+        `, opc).eq('estado', 'activo');
         const rango = buildRango(año, mes, fechaDesde, fechaHasta);
         if (rango) q = q.gte('rodeos.fecha', rango.inicio).lte('rodeos.fecha', rango.fin);
         if (usuario_pagado_id) q = q.eq('usuario_pagado_id', usuario_pagado_id);
@@ -211,17 +219,27 @@ function _buildReportHelpers(supabase) {
         if (asociacion)        q = q.ilike('rodeos.asociacion', `%${asociacion}%`);
         if (club)              q = q.ilike('rodeos.club', `%${club}%`);
         if (tipo_rodeo_id)     q = q.eq('rodeos.tipo_rodeo_id', tipo_rodeo_id);
-        const { data, error } = await q;
-        if (error) throw new Error(error.message);
-        return data || [];
+        return q;
+        };
+        return seleccionarPaginado({ construirConsulta: construir, ordenarPor: 'id' })
+            .catch(e => { throw new Error('asignaciones: ' + e.message); });
     }
 
+    // Release 4 (2026-12-07): antes, con el año completo, el `.in('asignacion_id',
+    // todas las asignaciones)` de bonos fallaba (cabeceras > 16 KB) y el error se
+    // ignoraba: los reportes por asociación/club/tipo/jurado/categoría y el Excel
+    // agregado informaban los bonos en $0 SIN aviso. Las asignaciones tampoco se
+    // paginaban (corte silencioso en 1000). Ahora: asignaciones paginadas, bonos
+    // por lotes, errores explícitos. Mismas reglas de suma de bonos que antes.
     async function agregarBonos(asignaciones) {
         if (!asignaciones.length) return asignaciones;
         const ids = asignaciones.map(a => a.id);
-        const { data: bonos } = await supabase.from('bonos_solicitados')
-            .select('asignacion_id, estado, monto_aprobado, monto_solicitado, distancia_declarada')
-            .in('asignacion_id', ids);
+        const bonos = await seleccionarPorLotes({
+            construirConsulta: (opc) => supabase.from('bonos_solicitados')
+                .select('id, asignacion_id, estado, monto_aprobado, monto_solicitado, distancia_declarada, created_at', opc),
+            columna: 'asignacion_id', ids, ordenarPor: 'id'
+        }).catch(e => { throw new Error('bonos_solicitados: ' + e.message); });
+        bonos.sort((a, b) => String(a.created_at || '').localeCompare(String(b.created_at || '')) || (String(a.id) < String(b.id) ? -1 : 1));
         const bonoMap = {};
         (bonos || []).forEach(b => {
             if (!bonoMap[b.asignacion_id]) bonoMap[b.asignacion_id] = [];

@@ -14,6 +14,7 @@
 // Las RPC de escritura viven en la migración 103; aquí solo se lee.
 // ─────────────────────────────────────────────────────────────────────────
 const supabase = require('../config/supabase');
+const { seleccionarPorLotes, seleccionarPaginado } = require('./consultaPorLotes');
 
 const TIPO_A = 'resultado_alterado';
 const TIPO_B = 'video_derivado';
@@ -28,17 +29,19 @@ const TIPO_CASO_LABEL = { interpretativa: 'Apreciación', reglamentaria: 'Reglam
 async function cargarRevisiones({ evaluacionIds = null } = {}) {
     if (Array.isArray(evaluacionIds) && evaluacionIds.length === 0) return [];
 
-    let qa = supabase.from('evaluacion_revisiones_comision')
-        .select('id, evaluacion_id, ciclo_id, estado, decision, observacion_comision, resuelto_por, resuelto_en, created_at, comentario_alteracion, analista_id, cierre_excepcional_id, cierre_admin_por, cierre_admin_en, cierre_admin_motivo')
+    // Release 4 (2026-12-07): por lotes de 150 evaluaciones y paginada (antes
+    // un solo `.in()` — el listado/exportación de Análisis de Casos lo llama
+    // con TODAS las evaluaciones — y sin paginar: corte silencioso en 1000).
+    const qa = (opc) => supabase.from('evaluacion_revisiones_comision')
+        .select('id, evaluacion_id, ciclo_id, estado, decision, observacion_comision, resuelto_por, resuelto_en, created_at, comentario_alteracion, analista_id, cierre_excepcional_id, cierre_admin_por, cierre_admin_en, cierre_admin_motivo', opc)
         .neq('estado', 'anulada');
-    let qb = supabase.from('evaluacion_casos')
-        .select('id, evaluacion_id, ciclo_id, numero_caso, tipo_caso, descuento_puntos, estado, decision_comision, comentario_comision, comision_miembro_id, comision_decidio_en, analista_decidio_en, anulado, decision_admin_excepcional, admin_excepcional_por, admin_excepcional_en, motivo_admin_excepcional, cierre_excepcional_id')
+    const qb = (opc) => supabase.from('evaluacion_casos')
+        .select('id, evaluacion_id, ciclo_id, numero_caso, tipo_caso, descuento_puntos, estado, decision_comision, comentario_comision, comision_miembro_id, comision_decidio_en, analista_decidio_en, anulado, decision_admin_excepcional, admin_excepcional_por, admin_excepcional_en, motivo_admin_excepcional, cierre_excepcional_id', opc)
         .eq('decision_analista', 'derivar_comision');
-    if (evaluacionIds) { qa = qa.in('evaluacion_id', evaluacionIds); qb = qb.in('evaluacion_id', evaluacionIds); }
-
-    const [{ data: a, error: ea }, { data: b, error: eb }] = await Promise.all([qa, qb]);
-    if (ea) throw new Error(ea.message);
-    if (eb) throw new Error(eb.message);
+    const leer = (construirConsulta) => evaluacionIds
+        ? seleccionarPorLotes({ construirConsulta, columna: 'evaluacion_id', ids: evaluacionIds, ordenarPor: 'id' })
+        : seleccionarPaginado({ construirConsulta, ordenarPor: 'id' });
+    const [a, b] = await Promise.all([leer(qa), leer(qb)]);
 
     // resuelto_por_tipo distingue SIEMPRE quién cerró la revisión:
     //   'comision'           → decisión ERROR/ACIERTO de la Comisión

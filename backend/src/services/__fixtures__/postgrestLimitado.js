@@ -48,6 +48,7 @@ function crearPostgrestLimitado(tablas, { maxRows = 1000, maxIdsIn = 390, fallar
             eq(c, v) { st.filtros.push(f => valor(f, c) === v); return b; },
             neq(c, v) { st.filtros.push(f => { const x = valor(f, c); return x !== null && x !== undefined && x !== v; }); return b; },
             gte(c, v) { st.filtros.push(f => valor(f, c) >= v); return b; },
+            gt(c, v) { st.filtros.push(f => valor(f, c) > v); return b; },
             lte(c, v) { st.filtros.push(f => valor(f, c) <= v); return b; },
             in(c, vals) {
                 st.maxIn = Math.max(st.maxIn, vals.length);

@@ -38,7 +38,12 @@ function datos() {
             { id: 'K2c', evaluacion_id: 'E2', tipo_caso: 'interpretativa', estado: 'resuelto', anulado: false, ciclo_id: 'X' },
             { id: 'K3', evaluacion_id: 'E3', tipo_caso: 'interpretativa', estado: 'resuelto', decision_analista: 'derivar_comision', decision_comision: 'aprueba_apelacion', anulado: false, ciclo_id: 'Y' }
         ],
-        asignaciones: [], evaluacion_ciclos: [], evaluacion_respuestas_jurado: [], rodeos: [], administradores: []
+        asignaciones: [], evaluacion_ciclos: [], evaluacion_respuestas_jurado: [],
+        // Release 4: el listado lee rodeo y analista de sus tablas (como en la base real),
+        // ya no de objetos incrustados en la fila de la evaluación.
+        rodeos: [['E1', 'Club Uno', 'Ñuble', '2026-11-01'], ['E2', 'Club Dos', 'Maule', '2026-11-02'], ['E3', 'Club Tres', 'Talca', '2026-11-03'], ['E4', 'Club Cuatro', 'Ñuble', '2026-11-04']]
+            .map(([e, club, asociacion, fecha]) => ({ id: 'R-' + e, club, asociacion, fecha })),
+        administradores: [{ id: 'AN-1', nombre_completo: 'Ana Analista' }]
     };
 }
 beforeEach(() => { global.__sb = crearSupabaseMemoria({ tablas: datos() }); });

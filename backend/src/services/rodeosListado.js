@@ -298,10 +298,21 @@ async function resolverBusquedaJuradoIds(buscar) {
 // `not in` sobre cientos de IDs supera el límite de cabeceras de Node
 // (~390 UUIDs) y la consulta fallaba (antes: Excel de Rodeos vacío con los
 // filtros de estado del jurado, designaciones o cartillas).
+// Máximo de IDs que se envían dentro de una misma consulta (`.in()` / `or(id.in…)`):
+// el mismo tamaño de lote que consultaPorLotes.js, muy por debajo del umbral
+// de ~390 UUIDs que rompe las cabeceras de Node.
+const LIMITE_IDS_EN_CONSULTA = 150;
+
+// `%texto%` sin distinguir mayúsculas, con la semántica de ILIKE (% y _).
+function patronIlike(texto) {
+    const esc = String(texto).replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/%/g, '.*').replace(/_/g, '.');
+    return new RegExp('^.*' + esc + '.*$', 'is');
+}
+
 async function construirConsultaRodeosFiltrada(q, selectClause) {
     const { incluir, excluir } = await resolverFiltrosComplejos(q);
     if (Array.isArray(incluir) && incluir.length === 0) {
-        return { construir: null, incluir, excluir, vacioPorFiltro: true };
+        return { construir: null, construirCon: null, incluir, excluir, vacioPorFiltro: true, filtroEnMemoria: null };
     }
     const buscarRodeoIds = await resolverBusquedaJuradoIds(q.buscar);
     let tipoIds = null;
@@ -310,11 +321,25 @@ async function construirConsultaRodeosFiltrada(q, selectClause) {
             .from('tipos_rodeo').select('id', opc).eq('categoria_rodeo_id', q.categoria_rodeo_id));
         tipoIds = tiposConCat.map(t => t.id);
     }
-    const construir = (opc) => aplicarFiltrosSimplesRodeos(supabase.from('rodeos').select(selectClause, opc), q, buscarRodeoIds, tipoIds);
-    return { construir, incluir, excluir, vacioPorFiltro: false };
+    // Release 4: si la búsqueda libre coincide con muchos rodeos por nombre de
+    // jurado/delegado, el `or(…,id.in.(cientos de IDs))` rompía la consulta.
+    // En ese caso la búsqueda se aplica en memoria con la MISMA regla (club o
+    // asociación ILIKE, o rodeo del jurado/delegado buscado).
+    let filtroEnMemoria = null;
+    if (q.buscar && buscarRodeoIds.length > LIMITE_IDS_EN_CONSULTA) {
+        const re = patronIlike(q.buscar), ids = new Set(buscarRodeoIds);
+        filtroEnMemoria = (r) => re.test(String(r.club ?? '')) || re.test(String(r.asociacion ?? '')) || ids.has(r.id);
+    }
+    const construirCon = (sel) => (opc) => aplicarFiltrosSimplesRodeos(supabase.from('rodeos').select(sel, opc), q, buscarRodeoIds, tipoIds, !!filtroEnMemoria);
+    return { construir: construirCon(selectClause), construirCon, incluir, excluir, vacioPorFiltro: false, filtroEnMemoria };
 }
 
-function aplicarFiltrosSimplesRodeos(query, q, buscarRodeoIds, tipoIds) {
+// ¿La selección necesita la lectura robusta (listas de IDs o búsqueda en memoria)?
+function requiereLecturaRobusta(consulta) {
+    return consulta.incluir !== null || consulta.excluir.length > 0 || !!consulta.filtroEnMemoria;
+}
+
+function aplicarFiltrosSimplesRodeos(query, q, buscarRodeoIds, tipoIds, buscarEnMemoria = false) {
     if (q.estado) query = query.eq('estado', q.estado);
     else          query = query.eq('estado', 'activo');
 
@@ -330,7 +355,7 @@ function aplicarFiltrosSimplesRodeos(query, q, buscarRodeoIds, tipoIds) {
     }
     if (q.tipo_rodeo_id || q.tipo) query = query.eq('tipo_rodeo_id', q.tipo_rodeo_id || q.tipo);
     if (q.origen) query = query.eq('origen', q.origen);
-    if (q.buscar) {
+    if (q.buscar && !buscarEnMemoria) {
         const orBase = `club.ilike.%${q.buscar}%,asociacion.ilike.%${q.buscar}%`;
         query = buscarRodeoIds.length > 0
             ? query.or(`${orBase},id.in.(${buscarRodeoIds.join(',')})`)
@@ -365,13 +390,24 @@ function aplicarFiltrosSimplesRodeos(query, q, buscarRodeoIds, tipoIds) {
 // desempate dependía del orden físico). Errores siempre propagados.
 // `selectClause` debe incluir `id` y `fecha`.
 async function leerRodeosFiltrados(q, selectClause) {
-    const { construir, incluir, excluir, vacioPorFiltro } = await construirConsultaRodeosFiltrada(q, selectClause);
-    if (vacioPorFiltro) return { rodeos: [], vacioPorFiltro: true };
-    const filas = await leerFilas('rodeos', construir, 'id', incluir === null ? null : incluir);
+    const consulta = await construirConsultaRodeosFiltrada(q, selectClause);
+    if (consulta.vacioPorFiltro) return { rodeos: [], vacioPorFiltro: true };
+    return { rodeos: await leerRodeosDeConsulta(consulta, selectClause), vacioPorFiltro: false };
+}
+
+// Orden único de Rodeos en listado, exportación y contadores: fecha
+// descendente y, a igual fecha, id ascendente.
+function compararRodeos(a, b) {
+    return String(b.fecha || '').localeCompare(String(a.fecha || '')) || (String(a.id) < String(b.id) ? -1 : String(a.id) > String(b.id) ? 1 : 0);
+}
+
+async function leerRodeosDeConsulta(consulta, selectClause) {
+    const { incluir, excluir, filtroEnMemoria } = consulta;
+    // La búsqueda en memoria necesita club/asociación aunque el llamador no los pida.
+    const sel = filtroEnMemoria && !/\bclub\b/.test(selectClause) ? selectClause + ', club, asociacion' : selectClause;
+    const filas = await leerFilas('rodeos', consulta.construirCon(sel), 'id', incluir === null ? null : incluir);
     const excluirSet = new Set(excluir);
-    const rodeos = filas.filter(r => !excluirSet.has(r.id))
-        .sort((a, b) => String(b.fecha || '').localeCompare(String(a.fecha || '')) || (String(a.id) < String(b.id) ? -1 : String(a.id) > String(b.id) ? 1 : 0));
-    return { rodeos, vacioPorFiltro: false };
+    return filas.filter(r => !excluirSet.has(r.id) && (!filtroEnMemoria || filtroEnMemoria(r))).sort(compararRodeos);
 }
 
 // Listado paginado de la tabla (GET /admin/rodeos sin "Priorizar"): misma
@@ -968,6 +1004,9 @@ module.exports = {
     construirQueryRodeosFiltrada,
     construirConsultaRodeosFiltrada,
     leerRodeosFiltrados,
+    leerRodeosDeConsulta,
+    requiereLecturaRobusta,
+    compararRodeos,
     obtenerTodosLosIdsFiltrados,
     textoEstadoDesignacion,
     cargarStatsAsignacionesPorRodeo,
