@@ -4,6 +4,7 @@ const supabase = require('../../config/supabase');
 const ExcelJS = require('exceljs');
 const { soloNoAnalista, soloNoComisionTecnica } = require('../../middleware/auth');
 const { obtenerMatrizParticipacion } = require('../../services/matrizParticipacion');
+const { seleccionarPaginado, seleccionarPorLotes } = require('../../services/consultaPorLotes');
 
 /**
  * Obtiene el mes y año actual en zona horaria de Chile (America/Santiago).
@@ -279,6 +280,17 @@ router.get('/', soloNoAnalista, soloNoComisionTecnica, async (req, res) => {
     }
 });
 
+// ── Release 3: helpers de integridad del dashboard de desempeño ─────────
+async function conPrefijoDash(prefijo, promesa) {
+    try { return await promesa; } catch (e) { throw new Error(prefijo + ': ' + e.message); }
+}
+// Mismo Math.round y decimales que antes, sin el ruido de punto flotante que
+// hacía depender el resultado del orden de suma (incidente 2026-12-02).
+function redondearDash(n, decimales) {
+    const f = 10 ** decimales;
+    return Math.round(Number((n * f).toPrecision(12))) / f;
+}
+
 // GET /api/admin/dashboard/desempeno?año=&mes=&desde=&hasta=&categoria=&tipo=
 // Análisis ejecutivo de desempeño y distribución (notas + salidas). No toca la ruta principal.
 router.get('/desempeno', async (req, res) => {
@@ -300,43 +312,57 @@ router.get('/desempeno', async (req, res) => {
         : `${año}-12-31`);
 
     try {
+        // Release 3 (2026-12-07) — integridad del dashboard:
+        //   · asignaciones del período PAGINADAS (antes sin paginar: corte
+        //     silencioso de 1000 filas);
+        //   · notas por lotes (antes un `.in()` con todas las asignaciones del
+        //     período: con la temporada o el año fallaba por cabeceras > 16 KB y
+        //     el error se ignoraba → "0 notas" y promedios vacíos para todos);
+        //   · personas: quienes participaron en el período se cargan aunque hoy
+        //     estén inactivas (su estado actual no borra su historia). La
+        //     dotación activa (sin_salidas) sigue considerando solo activos;
+        //   · errores explícitos y redondeo exacto (independiente del orden).
         // ── 1. Asignaciones en el período ────────────────────────────────
-        let qAsigs = supabase
-            .from('asignaciones')
-            .select('id, usuario_pagado_id, tipo_persona, estado_designacion, categoria_aplicada, rodeos!inner(fecha)')
-            .eq('estado', 'activo')
-            .gte('rodeos.fecha', inicio)
-            .lte('rodeos.fecha', fin);
-        if (tipoFiltro) qAsigs = qAsigs.eq('tipo_persona', tipoFiltro);
-
-        const { data: asigs, error: errAsigs } = await qAsigs;
-        if (errAsigs) throw new Error('asignaciones: ' + errAsigs.message);
-        const todasAsigs = asigs || [];
+        const todasAsigs = await conPrefijoDash('asignaciones', seleccionarPaginado({
+            construirConsulta: (opc) => {
+                let q = supabase
+                    .from('asignaciones')
+                    .select('id, usuario_pagado_id, tipo_persona, estado_designacion, categoria_aplicada, rodeos!inner(fecha)', opc)
+                    .eq('estado', 'activo')
+                    .gte('rodeos.fecha', inicio)
+                    .lte('rodeos.fecha', fin);
+                if (tipoFiltro) q = q.eq('tipo_persona', tipoFiltro);
+                return q;
+            },
+            ordenarPor: 'id'
+        }));
         const asigIds    = todasAsigs.map(a => a.id);
 
-        // ── 2. Usuarios activos ──────────────────────────────────────────
-        let qUsuarios = supabase
-            .from('usuarios_pagados')
-            .select('id, nombre_completo, categoria, tipo_persona')
-            .eq('activo', true);
-        if (tipoFiltro) qUsuarios = qUsuarios.eq('tipo_persona', tipoFiltro);
-        const { data: usuarios } = await qUsuarios;
-
+        // ── 2. Personas: dotación activa + participantes del período ─────
+        const activos = await conPrefijoDash('usuarios_pagados (activos)', seleccionarPaginado({
+            construirConsulta: (opc) => {
+                let q = supabase.from('usuarios_pagados').select('id, nombre_completo, categoria, tipo_persona, activo', opc).eq('activo', true);
+                if (tipoFiltro) q = q.eq('tipo_persona', tipoFiltro);
+                return q;
+            },
+            ordenarPor: 'id'
+        }));
         const usuariosMap = {};
-        (usuarios || []).forEach(u => { usuariosMap[u.id] = u; });
+        activos.forEach(u => { usuariosMap[u.id] = u; });
 
-        // Cambio de función (migración 100): con filtro de tipo, quien
-        // participó con ESA función en el período pero hoy tiene la otra
-        // también se carga — sus salidas históricas no desaparecen.
-        if (tipoFiltro) {
-            const faltantes = [...new Set(todasAsigs.map(a => a.usuario_pagado_id).filter(id => id && !usuariosMap[id]))];
-            if (faltantes.length > 0) {
-                const { data: otros } = await supabase
-                    .from('usuarios_pagados')
-                    .select('id, nombre_completo, categoria, tipo_persona')
-                    .in('id', faltantes)
-                    .eq('activo', true);
-                (otros || []).forEach(u => { if (!usuariosMap[u.id]) usuariosMap[u.id] = { ...u, _solo_historico: true }; });
+        // Participantes que no están en la dotación listada arriba: personas
+        // hoy inactivas o que hoy tienen otra función (cambio de función,
+        // migración 100). Sus salidas y notas del período se conservan; no
+        // forman parte de la dotación activa (_solo_historico).
+        const faltantes = [...new Set(todasAsigs.map(a => a.usuario_pagado_id).filter(id => id && !usuariosMap[id]))];
+        if (faltantes.length > 0) {
+            const otros = await conPrefijoDash('usuarios_pagados (participantes)', seleccionarPorLotes({
+                construirConsulta: (opc) => supabase.from('usuarios_pagados').select('id, nombre_completo, categoria, tipo_persona, activo', opc),
+                columna: 'id', ids: faltantes, ordenarPor: 'id'
+            }));
+            otros.forEach(u => { if (!usuariosMap[u.id]) usuariosMap[u.id] = { ...u, _solo_historico: true }; });
+            if (otros.length !== faltantes.length) {
+                throw new Error(`usuarios_pagados (participantes): se esperaban ${faltantes.length} personas y se obtuvieron ${otros.length}`);
             }
         }
         // Función y categoría con las que participó en ESA designación. Para
@@ -353,11 +379,11 @@ router.get('/desempeno', async (req, res) => {
         // ── 3. Notas para esas asignaciones ─────────────────────────────
         const notasMap = {};
         if (asigIds.length > 0) {
-            const { data: notas } = await supabase
-                .from('notas_rodeo')
-                .select('asignacion_id, nota')
-                .in('asignacion_id', asigIds);
-            (notas || []).forEach(n => { notasMap[n.asignacion_id] = parseFloat(n.nota); });
+            const notas = await conPrefijoDash('notas_rodeo', seleccionarPorLotes({
+                construirConsulta: (opc) => supabase.from('notas_rodeo').select('id, asignacion_id, nota', opc),
+                columna: 'asignacion_id', ids: asigIds, ordenarPor: 'id'
+            }));
+            notas.forEach(n => { notasMap[n.asignacion_id] = parseFloat(n.nota); });
         }
 
         // ── 4. Agregar por usuario ───────────────────────────────────────
@@ -371,7 +397,7 @@ router.get('/desempeno', async (req, res) => {
             const clave = uid + '::' + funcion;
             const cat = categoriaDe(a, u);
             if (!perUser[clave]) {
-                perUser[clave] = { id: uid, nombre: u.nombre_completo, categoria: cat, tipo: funcion, salidas: 0, notas: [], _fechaCat: '' };
+                perUser[clave] = { id: uid, nombre: u.nombre_completo, categoria: cat, tipo: funcion, activo: u.activo !== false, salidas: 0, notas: [], _fechaCat: '' };
             }
             // Ex-jurado: su fila usa la categoría aplicada más reciente del
             // período (mismo criterio que Matriz y Evaluación de Desempeño).
@@ -387,9 +413,12 @@ router.get('/desempeno', async (req, res) => {
 
         let stats = Object.values(perUser).map(u => ({
             id: u.id, nombre: u.nombre, categoria: u.categoria, tipo: u.tipo,
+            // Estado ACTUAL de la persona (informativo): sus salidas y notas del
+            // período cuentan igual aunque hoy esté inactiva.
+            activo: u.activo,
             salidas: u.salidas, evaluaciones: u.notas.length,
             promedio_nota: u.notas.length
-                ? Math.round((u.notas.reduce((s, n) => s + n, 0) / u.notas.length) * 100) / 100
+                ? redondearDash(u.notas.reduce((s, n) => s + n, 0) / u.notas.length, 2)
                 : null,
             _notas: u.notas
         }));
@@ -399,14 +428,14 @@ router.get('/desempeno', async (req, res) => {
         const todasNotas = stats.flatMap(u => u._notas);
         const resumen = {
             promedio_nota_general: todasNotas.length
-                ? Math.round((todasNotas.reduce((s, n) => s + n, 0) / todasNotas.length) * 100) / 100
+                ? redondearDash(todasNotas.reduce((s, n) => s + n, 0) / todasNotas.length, 2)
                 : null,
             total_notas:      todasNotas.length,
             total_evaluados:  stats.filter(u => u.evaluaciones > 0).length,
             total_usuarios:   stats.length,
             total_salidas:    stats.reduce((s, u) => s + u.salidas, 0),
             promedio_salidas: stats.length
-                ? Math.round((stats.reduce((s, u) => s + u.salidas, 0) / stats.length) * 10) / 10
+                ? redondearDash(stats.reduce((s, u) => s + u.salidas, 0) / stats.length, 1)
                 : 0
         };
 
@@ -423,9 +452,9 @@ router.get('/desempeno', async (req, res) => {
             por_categoria[cat] = {
                 usuarios:         data.salidas.length,
                 total_salidas:    sumS,
-                promedio_salidas: Math.round((sumS / data.salidas.length) * 10) / 10,
+                promedio_salidas: redondearDash(sumS / data.salidas.length, 1),
                 promedio_nota:    data.notas.length
-                    ? Math.round((data.notas.reduce((s, n) => s + n, 0) / data.notas.length) * 100) / 100
+                    ? redondearDash(data.notas.reduce((s, n) => s + n, 0) / data.notas.length, 2)
                     : null,
                 evaluados: data.notas.length
             };
@@ -459,7 +488,7 @@ router.get('/desempeno', async (req, res) => {
                 }
             });
         });
-        const avg = arr => arr.length ? Math.round((arr.reduce((s, n) => s + n, 0) / arr.length) * 100) / 100 : null;
+        const avg = arr => arr.length ? redondearDash(arr.reduce((s, n) => s + n, 0) / arr.length, 2) : null;
         const bucketToRow = (key, d) => ({
             periodo: key, salidas: d.salidas,
             promedio_nota: avg(d._notas),
@@ -487,7 +516,7 @@ router.get('/desempeno', async (req, res) => {
         const usersConSalida = new Set(Object.keys(perUser));
         const sin_salidas = Object.values(usuariosMap)
             .filter(u => {
-                if (u._solo_historico) return false;
+                if (u._solo_historico || u.activo === false) return false;
                 if (usersConSalida.has(u.id + '::' + u.tipo_persona)) return false;
                 const cat = u.tipo_persona === 'delegado_rentado' ? 'DR' : (u.categoria || '?');
                 if (catFiltro && cat !== catFiltro) return false;
@@ -514,9 +543,21 @@ router.get('/desempeno', async (req, res) => {
         resumen.min_salidas_activos = ranking_menor.length > 0 ? ranking_menor[0].salidas : null;
 
         // ── 9. Alertas de distribución ───────────────────────────────────
+        // Decisión 2026-12-07: las alertas de SOBRE/SUBUTILIZACIÓN son
+        // operativas (gestionan futuras designaciones): excluyen a las personas
+        // hoy inactivas y su umbral se calcula SOLO con personas activas — el
+        // mismo grupo de referencia que tenían antes del Release 3 (cuando las
+        // inactivas no se cargaban). Los indicadores históricos del período
+        // (resumen, por_categoria, rankings, evolución) sí las incluyen.
+        const promSalidasActivosPorCat = {};
+        {
+            const acc = {};
+            stats.filter(u => u.activo !== false).forEach(u => { (acc[u.categoria] = acc[u.categoria] || []).push(u.salidas); });
+            Object.entries(acc).forEach(([cat, arr]) => { promSalidasActivosPorCat[cat] = redondearDash(arr.reduce((s, n) => s + n, 0) / arr.length, 1); });
+        }
         const alertas = [];
         stats.forEach(u => {
-            const promCat = por_categoria[u.categoria]?.promedio_salidas || 0;
+            const promCat = u.activo === false ? 0 : (promSalidasActivosPorCat[u.categoria] || 0);
             if (promCat >= 2) {
                 const umbralAlto = Math.max(promCat * 1.5, promCat + 2);
                 if (u.salidas >= umbralAlto) {
@@ -534,7 +575,13 @@ router.get('/desempeno', async (req, res) => {
         const prioridadAlerta = { sobreutilizado: 0, subutilizado: 1, nota_baja: 2, sin_evaluar: 3 };
         alertas.sort((a, b) => (prioridadAlerta[a.tipo] ?? 9) - (prioridadAlerta[b.tipo] ?? 9));
 
-        res.json({ periodo: { año, mes, inicio, fin }, resumen, por_categoria, evolucion_mensual, evolucion_semanal, ranking_salidas, ranking_menor, sin_salidas, ranking_notas, alertas: alertas.slice(0, 30) });
+        const metodologia = {
+            categoria: 'Agrupación por categoría ACTUAL de la persona (mismo criterio que la Matriz de Participación); una persona que hoy ejerce otra función se agrupa con la categoría aplicada más reciente del período.',
+            personas_historicas: 'Los indicadores del período incluyen a las personas hoy inactivas o en receso que tuvieron salidas o notas en él.',
+            alertas_operativas: 'Las alertas de sobre/subutilización consideran solo personas activas; su umbral se calcula con el promedio de salidas de las personas activas de cada categoría.',
+            dotacion_sin_salidas: '"Sin salidas" lista solo personas activas.'
+        };
+        res.json({ periodo: { año, mes, inicio, fin }, resumen, por_categoria, evolucion_mensual, evolucion_semanal, ranking_salidas, ranking_menor, sin_salidas, ranking_notas, alertas: alertas.slice(0, 30), metodologia });
 
     } catch (err) {
         console.error('[DASHBOARD/DESEMPENO]', err.message);

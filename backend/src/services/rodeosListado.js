@@ -59,6 +59,14 @@ function intersectIds(current, newIds) {
 // (jurado/delegado asignado, estado de respuesta, cartillas, video).
 // @returns { incluir: string[]|null, excluir: string[] } — incluir=null
 // significa "sin restricción por estos filtros".
+// Release 3 (2026-12-07): las pre-consultas de filtros ignoraban su error y
+// leían tablas completas sin paginar (corte silencioso en 1000 filas): un
+// fallo o un truncamiento se convertía en "ningún rodeo coincide" o en un
+// filtro incompleto. Ahora se leen completas (paginadas o por lotes) y
+// cualquier error se propaga con el nombre del filtro. Mismos filtros y
+// mismas reglas que antes.
+const leerTodo = (prefijo, construirConsulta) => leerFilas(prefijo, construirConsulta, 'id', null);
+
 async function resolverFiltrosComplejos(q) {
     const { jurado_id, delegado_id, estado_jurado, estado_delegado,
             cartilla_jurado, cartilla_delegado, video,
@@ -83,32 +91,34 @@ async function resolverFiltrosComplejos(q) {
     const excluirSet = new Set();
 
     if (jurado_id) {
-        const { data } = await supabase.from('asignaciones').select('rodeo_id')
-            .eq('usuario_pagado_id', jurado_id).eq('tipo_persona', 'jurado').eq('estado', 'activo');
-        incluir = intersectIds(incluir, (data||[]).map(r => r.rodeo_id));
+        const data = await leerTodo('filtro jurado', (opc) => supabase.from('asignaciones').select('id, rodeo_id', opc)
+            .eq('usuario_pagado_id', jurado_id).eq('tipo_persona', 'jurado').eq('estado', 'activo'));
+        incluir = intersectIds(incluir, data.map(r => r.rodeo_id));
     }
     if (delegado_id) {
-        const { data } = await supabase.from('asignaciones').select('rodeo_id')
-            .eq('usuario_pagado_id', delegado_id).eq('tipo_persona', 'delegado_rentado').eq('estado', 'activo');
-        incluir = intersectIds(incluir, (data||[]).map(r => r.rodeo_id));
+        const data = await leerTodo('filtro delegado', (opc) => supabase.from('asignaciones').select('id, rodeo_id', opc)
+            .eq('usuario_pagado_id', delegado_id).eq('tipo_persona', 'delegado_rentado').eq('estado', 'activo'));
+        incluir = intersectIds(incluir, data.map(r => r.rodeo_id));
     }
     if (estado_jurado) {
-        let sq = supabase.from('asignaciones').select('rodeo_id')
-            .eq('tipo_persona', 'jurado').eq('estado', 'activo');
-        sq = estado_jurado === 'aceptado'
-            ? sq.or('estado_designacion.eq.aceptado,estado_designacion.is.null')
-            : sq.eq('estado_designacion', estado_jurado);
-        const { data } = await sq;
-        incluir = intersectIds(incluir, (data||[]).map(r => r.rodeo_id));
+        const data = await leerTodo('filtro estado jurado', (opc) => {
+            const sq = supabase.from('asignaciones').select('id, rodeo_id', opc)
+                .eq('tipo_persona', 'jurado').eq('estado', 'activo');
+            return estado_jurado === 'aceptado'
+                ? sq.or('estado_designacion.eq.aceptado,estado_designacion.is.null')
+                : sq.eq('estado_designacion', estado_jurado);
+        });
+        incluir = intersectIds(incluir, data.map(r => r.rodeo_id));
     }
     if (estado_delegado) {
-        let sq = supabase.from('asignaciones').select('rodeo_id')
-            .eq('tipo_persona', 'delegado_rentado').eq('estado', 'activo');
-        sq = estado_delegado === 'aceptado'
-            ? sq.or('estado_designacion.eq.aceptado,estado_designacion.is.null')
-            : sq.eq('estado_designacion', estado_delegado);
-        const { data } = await sq;
-        incluir = intersectIds(incluir, (data||[]).map(r => r.rodeo_id));
+        const data = await leerTodo('filtro estado delegado', (opc) => {
+            const sq = supabase.from('asignaciones').select('id, rodeo_id', opc)
+                .eq('tipo_persona', 'delegado_rentado').eq('estado', 'activo');
+            return estado_delegado === 'aceptado'
+                ? sq.or('estado_designacion.eq.aceptado,estado_designacion.is.null')
+                : sq.eq('estado_designacion', estado_delegado);
+        });
+        incluir = intersectIds(incluir, data.map(r => r.rodeo_id));
     }
     if (cartilla_jurado || q.cartilla_jurado_estado) {
         const unif = await cargarEstadoCartillaJuradoUnificadoPorRodeo();
@@ -150,8 +160,8 @@ async function resolverFiltrosComplejos(q) {
         }
     }
     if (video) {
-        const { data } = await supabase.from('rodeo_links').select('rodeo_id');
-        const ids = [...new Set((data||[]).map(r => r.rodeo_id))];
+        const data = await leerTodo('filtro video', (opc) => supabase.from('rodeo_links').select('id, rodeo_id', opc));
+        const ids = [...new Set(data.map(r => r.rodeo_id))];
         if (video === 'con') incluir = intersectIds(incluir, ids);
         else ids.forEach(id => excluirSet.add(id));
     }
@@ -163,10 +173,10 @@ async function resolverFiltrosComplejos(q) {
     // respuesta y a la vez ya publicada, o viceversa) — never combinados en
     // una sola condición.
     if (designacion_estado) {
-        const { data } = await supabase.from('asignaciones')
-            .select('rodeo_id, publicado, estado_designacion').eq('estado', 'activo');
+        const data = await leerTodo('filtro designaciones', (opc) => supabase.from('asignaciones')
+            .select('id, rodeo_id, publicado, estado_designacion', opc).eq('estado', 'activo'));
         const idsSet = new Set();
-        (data || []).forEach(a => {
+        data.forEach(a => {
             let match = false;
             if (designacion_estado === 'pendientes_publicacion') match = !a.publicado;
             else if (designacion_estado === 'sin_respuesta')      match = a.estado_designacion === 'pendiente';
@@ -182,9 +192,8 @@ async function resolverFiltrosComplejos(q) {
     // fila y por lo tanto nunca puede "incluirse" enumerando). ─────────────
     if (nota_comision_estado || nota_comision_min || nota_comision_max ||
         nota_delegado_estado || nota_delegado_min || nota_delegado_max) {
-        const { data } = await supabase.from('rodeo_notas_secundarias')
-            .select('rodeo_id, nota_comision, nota_delegado');
-        const rows = data || [];
+        const rows = await leerTodo('filtro notas comisión/delegado', (opc) => supabase.from('rodeo_notas_secundarias')
+            .select('id, rodeo_id, nota_comision, nota_delegado', opc));
         const aplicarNota = (campo, estadoParam, minParam, maxParam) => {
             if (!estadoParam && !minParam && !maxParam) return;
             if (estadoParam === 'sin') {
@@ -210,13 +219,14 @@ async function resolverFiltrosComplejos(q) {
     // criterio que evaluacionDesempenoJurados.js — nunca fuente='manual').
     // "con"/rango = existe AL MENOS UN jurado del rodeo que la cumple.
     if (nota_area_deportiva_estado || nota_area_deportiva_min || nota_area_deportiva_max) {
-        const { data: notasAD } = await supabase.from('notas_rodeo')
-            .select('asignacion_id, nota').eq('fuente', 'evaluacion_tecnica');
-        const asigIds = [...new Set((notasAD || []).map(n => n.asignacion_id))];
+        const notasAD = await leerTodo('filtro nota área deportiva', (opc) => supabase.from('notas_rodeo')
+            .select('id, asignacion_id, nota', opc).eq('fuente', 'evaluacion_tecnica'));
+        const asigIds = [...new Set(notasAD.map(n => n.asignacion_id))];
         let asigToRodeo = {};
         if (asigIds.length > 0) {
-            const { data: asigs } = await supabase.from('asignaciones').select('id, rodeo_id').in('id', asigIds);
-            (asigs || []).forEach(a => { asigToRodeo[a.id] = a.rodeo_id; });
+            const asigs = await leerFilas('filtro nota área deportiva (asignaciones)',
+                (opc) => supabase.from('asignaciones').select('id, rodeo_id', opc), 'id', asigIds);
+            asigs.forEach(a => { asigToRodeo[a.id] = a.rodeo_id; });
         }
         const conIds = new Set(), matchIds = new Set();
         (notasAD || []).forEach(n => {
@@ -256,20 +266,20 @@ async function resolverFiltrosComplejos(q) {
 // para incluirlos en el OR de club/asociación de la búsqueda libre. ───────
 async function resolverBusquedaJuradoIds(buscar) {
     if (!buscar) return [];
-    const { data: byImp } = await supabase
-        .from('asignaciones').select('rodeo_id')
-        .eq('estado', 'activo').ilike('nombre_importado', `%${buscar}%`);
+    const byImp = await leerTodo('búsqueda (nombre importado)', (opc) => supabase
+        .from('asignaciones').select('id, rodeo_id', opc)
+        .eq('estado', 'activo').ilike('nombre_importado', `%${buscar}%`));
 
-    const { data: usuariosMatch } = await supabase
-        .from('usuarios_pagados').select('id').ilike('nombre_completo', `%${buscar}%`);
+    const usuariosMatch = await leerTodo('búsqueda (usuarios)', (opc) => supabase
+        .from('usuarios_pagados').select('id', opc).ilike('nombre_completo', `%${buscar}%`));
 
-    const idSet = new Set((byImp || []).map(a => a.rodeo_id));
-    if (usuariosMatch && usuariosMatch.length > 0) {
+    const idSet = new Set(byImp.map(a => a.rodeo_id));
+    if (usuariosMatch.length > 0) {
         const uids = usuariosMatch.map(u => u.id);
-        const { data: byUser } = await supabase
-            .from('asignaciones').select('rodeo_id')
-            .eq('estado', 'activo').in('usuario_pagado_id', uids);
-        (byUser || []).forEach(a => idSet.add(a.rodeo_id));
+        const byUser = await leerFilas('búsqueda (asignaciones)', (opc) => supabase
+            .from('asignaciones').select('id, rodeo_id', opc)
+            .eq('estado', 'activo'), 'usuario_pagado_id', uids);
+        byUser.forEach(a => idSet.add(a.rodeo_id));
     }
     return [...idSet];
 }
@@ -282,27 +292,34 @@ async function resolverBusquedaJuradoIds(buscar) {
 // @returns { query, vacioPorFiltro } — si vacioPorFiltro=true, ya se sabe
 // que 0 rodeos corresponden (un filtro complejo no calzó con nada) y NO
 // debe ejecutarse ningún query adicional.
-async function construirQueryRodeosFiltrada(q, selectClause) {
+// Release 3: la parte "simple" de los filtros (todo salvo incluir/excluir)
+// como función que CONSTRUYE la consulta — reutilizable por lotes o paginada.
+// incluir/excluir se devuelven aparte: aplicarlos con `.in('id', …)` /
+// `not in` sobre cientos de IDs supera el límite de cabeceras de Node
+// (~390 UUIDs) y la consulta fallaba (antes: Excel de Rodeos vacío con los
+// filtros de estado del jurado, designaciones o cartillas).
+async function construirConsultaRodeosFiltrada(q, selectClause) {
     const { incluir, excluir } = await resolverFiltrosComplejos(q);
     if (Array.isArray(incluir) && incluir.length === 0) {
-        return { query: null, vacioPorFiltro: true };
+        return { construir: null, incluir, excluir, vacioPorFiltro: true };
     }
-
     const buscarRodeoIds = await resolverBusquedaJuradoIds(q.buscar);
+    let tipoIds = null;
+    if (q.categoria_rodeo_id) {
+        const tiposConCat = await leerTodo('filtro categoría de rodeo', (opc) => supabase
+            .from('tipos_rodeo').select('id', opc).eq('categoria_rodeo_id', q.categoria_rodeo_id));
+        tipoIds = tiposConCat.map(t => t.id);
+    }
+    const construir = (opc) => aplicarFiltrosSimplesRodeos(supabase.from('rodeos').select(selectClause, opc), q, buscarRodeoIds, tipoIds);
+    return { construir, incluir, excluir, vacioPorFiltro: false };
+}
 
-    let query = supabase
-        .from('rodeos')
-        .select(selectClause, { count: 'exact' })
-        .order('fecha', { ascending: false });
-
+function aplicarFiltrosSimplesRodeos(query, q, buscarRodeoIds, tipoIds) {
     if (q.estado) query = query.eq('estado', q.estado);
     else          query = query.eq('estado', 'activo');
 
     if (q.categoria_rodeo_id) {
         // Categoría directa en el rodeo OR heredada desde tipos_rodeo.
-        const { data: tiposConCat } = await supabase
-            .from('tipos_rodeo').select('id').eq('categoria_rodeo_id', q.categoria_rodeo_id);
-        const tipoIds = (tiposConCat || []).map(t => t.id);
         if (tipoIds.length > 0) {
             query = query.or(
                 `categoria_rodeo_id.eq.${q.categoria_rodeo_id},and(categoria_rodeo_id.is.null,tipo_rodeo_id.in.(${tipoIds.join(',')}))`
@@ -326,11 +343,6 @@ async function construirQueryRodeosFiltrada(q, selectClause) {
     if (filtroTemporada.tipo === 'sin_temporada') query = query.is('temporada_id', null);
     else if (filtroTemporada.tipo === 'especifica') query = query.eq('temporada_id', filtroTemporada.valor);
 
-    // Fechas — límites INCLUSIVOS (gte/lte), sobre una columna DATE (no
-    // timestamptz): la comparación es string-a-string contra YYYY-MM-DD, sin
-    // ninguna conversión de zona horaria de por medio (mismo formato que ya
-    // entrega <input type="date"> del frontend) — así se evita el clásico
-    // error de "un día de diferencia" de convertir a Date()/toISOString().
     if (q.fecha_desde) query = query.gte('fecha', q.fecha_desde);
     if (q.fecha_hasta) query = query.lte('fecha', q.fecha_hasta);
 
@@ -344,12 +356,35 @@ async function construirQueryRodeosFiltrada(q, selectClause) {
             query = query.gte('fecha', `${añoNum}-01-01`).lte('fecha', `${añoNum}-12-31`);
         }
     }
+    return query;
+}
 
+// Lectura COMPLETA de los rodeos que coinciden con los filtros: por lotes de
+// 150 cuando hay lista de inclusión, paginada si no; la exclusión se aplica en
+// memoria. Orden: fecha descendente y, a igual fecha, id ascendente (antes el
+// desempate dependía del orden físico). Errores siempre propagados.
+// `selectClause` debe incluir `id` y `fecha`.
+async function leerRodeosFiltrados(q, selectClause) {
+    const { construir, incluir, excluir, vacioPorFiltro } = await construirConsultaRodeosFiltrada(q, selectClause);
+    if (vacioPorFiltro) return { rodeos: [], vacioPorFiltro: true };
+    const filas = await leerFilas('rodeos', construir, 'id', incluir === null ? null : incluir);
+    const excluirSet = new Set(excluir);
+    const rodeos = filas.filter(r => !excluirSet.has(r.id))
+        .sort((a, b) => String(b.fecha || '').localeCompare(String(a.fecha || '')) || (String(a.id) < String(b.id) ? -1 : String(a.id) > String(b.id) ? 1 : 0));
+    return { rodeos, vacioPorFiltro: false };
+}
+
+// Listado paginado de la tabla (GET /admin/rodeos sin "Priorizar"): misma
+// consulta que antes (incluir/excluir aplicados en la consulta).
+async function construirQueryRodeosFiltrada(q, selectClause) {
+    const { construir, incluir, excluir, vacioPorFiltro } = await construirConsultaRodeosFiltrada(q, selectClause);
+    if (vacioPorFiltro) return { query: null, vacioPorFiltro: true };
+    let query = construir({ count: 'exact' }).order('fecha', { ascending: false });
     if (incluir !== null) query = query.in('id', incluir);
     else if (excluir.length > 0) query = query.not('id', 'in', `(${excluir.join(',')})`);
-
     return { query, vacioPorFiltro: false };
 }
+
 
 // ─── Universo COMPLETO de ids filtrados, sin depender del tope de 1000 ────
 // filas por página que aplica Supabase/PostgREST cuando no se pide un rango
@@ -360,21 +395,12 @@ async function construirQueryRodeosFiltrada(q, selectClause) {
 // query filtrada en cada vuelta en vez de reutilizar el mismo builder ya
 // ejecutado, para no depender de que un PostgrestFilterBuilder admita
 // re-ejecutarse tras cambiar `.range()`.
-const TAM_PAGINA_IDS = 1000;
+// Release 3: misma lectura robusta que la exportación (leerRodeosFiltrados);
+// antes, con un filtro de estado del jurado/designaciones/cartillas, el
+// `.in('id', ~450 IDs)` fallaba y los contadores respondían error.
 async function obtenerTodosLosIdsFiltrados(q) {
-    let ids = [];
-    let offset = 0;
-    while (true) {
-        const { query, vacioPorFiltro } = await construirQueryRodeosFiltrada(q, 'id');
-        if (vacioPorFiltro) return { ids: [], vacioPorFiltro: true };
-        const { data, error } = await query.range(offset, offset + TAM_PAGINA_IDS - 1);
-        if (error) throw new Error(error.message);
-        const pagina = data || [];
-        ids = ids.concat(pagina.map(r => r.id));
-        if (pagina.length < TAM_PAGINA_IDS) break;
-        offset += TAM_PAGINA_IDS;
-    }
-    return { ids, vacioPorFiltro: false };
+    const { rodeos, vacioPorFiltro } = await leerRodeosFiltrados(q, 'id, fecha');
+    return { ids: rodeos.map(r => r.id), vacioPorFiltro };
 }
 
 // ─── Texto legible de "Estado designación" para UN jurado/delegado ────────
@@ -940,6 +966,8 @@ module.exports = {
     resolverFiltrosComplejos,
     resolverBusquedaJuradoIds,
     construirQueryRodeosFiltrada,
+    construirConsultaRodeosFiltrada,
+    leerRodeosFiltrados,
     obtenerTodosLosIdsFiltrados,
     textoEstadoDesignacion,
     cargarStatsAsignacionesPorRodeo,

@@ -864,7 +864,8 @@ describe('obtenerTodosLosIdsFiltrados — cierre: exacto, sin depender del tope 
     });
 
     test('más de 1000 resultados se acumulan en varias vueltas de 1000 (nunca se trunca)', async () => {
-        const dataset = Array.from({ length: 1234 }, (_, i) => ({ id: `r${i}` }));
+        // Fechas descendentes por índice: el orden real (fecha desc) es r0 … r1233.
+        const dataset = Array.from({ length: 1234 }, (_, i) => ({ id: `r${i}`, fecha: new Date(Date.UTC(2030, 0, 1) - i * 86400000).toISOString().slice(0, 10) }));
         supabase.from.mockImplementation(tabla => tabla === 'rodeos' ? crearChainRodeosPaginado(dataset) : crearChain(tabla));
         const { ids, vacioPorFiltro } = await obtenerTodosLosIdsFiltrados({});
         expect(vacioPorFiltro).toBe(false);

@@ -100,16 +100,16 @@ router.get('/', soloNoAnalista, soloNoComisionTecnica, capturar('No se pudo carg
         if (idsPagina.length === 0) {
             rodeos = [];
         } else {
-            const { query: queryPagina, vacioPorFiltro: vacioPagina } = await construirQueryRodeosFiltrada(req.query, SELECT_RODEOS);
-            if (vacioPagina) {
-                rodeos = [];
-            } else {
-                const { data, error } = await queryPagina.in('id', idsPagina);
-                if (error) return res.status(500).json({ error: error.message });
-                const porId = {};
-                (data || []).forEach(r => { porId[r.id] = r; });
-                rodeos = idsPagina.map(id => porId[id]).filter(Boolean);
-            }
+            // Release 3: los ids de la página YA cumplen todos los filtros
+            // (obtenerTodosLosIdsFiltrados); se leen directamente por id. Antes
+            // se volvía a aplicar `.in('id', incluir)` con cientos de IDs y la
+            // consulta fallaba con los filtros de estado/cartillas/designaciones.
+            const { data, error } = await supabase.from('rodeos').select(SELECT_RODEOS).in('id', idsPagina);
+            if (error) return res.status(500).json({ error: error.message });
+            const porId = {};
+            (data || []).forEach(r => { porId[r.id] = r; });
+            rodeos = idsPagina.map(id => porId[id]).filter(Boolean);
+            if (rodeos.length !== idsPagina.length) return res.status(500).json({ error: 'No se pudieron recuperar todos los rodeos de la página. Intenta nuevamente.' });
         }
     } else {
         const { query, vacioPorFiltro } = await construirQueryRodeosFiltrada(req.query, SELECT_RODEOS);

@@ -11,6 +11,7 @@ const router  = express.Router();
 const supabase = require('../../config/supabase');
 const { obtenerRetencion } = require('../../services/calculo');
 const { obtenerResumenJurados } = require('../../services/resumenJurados');
+const { cargarDatosExportEvaluaciones, cargarDatosExportJurados } = require('../../services/reportesEvaluacionTecnicaExport');
 
 // ─── Helper: construir rango de fechas desde filtros ──────────
 function buildRango(año, mes, fechaDesde, fechaHasta) {
@@ -650,67 +651,22 @@ router.get('/evaluaciones', async (req, res) => {
 });
 
 // GET /api/admin/reportes/evaluaciones/exportar — CSV
+// Release 3 (2026-12-07): datos completos (lotes + paginación) desde
+// services/reportesEvaluacionTecnicaExport.js; si cualquier consulta falla
+// responde 500 y NO genera el CSV (antes: CSV con solo el encabezado).
+function csvCampo(v) {
+    const s = v == null ? '' : String(v);
+    return s.includes(';') || s.includes('"') || s.includes('\n') ? `"${s.replace(/"/g, '""')}"` : s;
+}
 router.get('/evaluaciones/exportar', async (req, res) => {
     try {
         const { temporada, asociacion, estado } = req.query;
-
-        let rodeosQuery = supabase.from('rodeos').select('id, club, asociacion, fecha');
-        if (temporada) {
-            const anio = parseInt(temporada);
-            if (!isNaN(anio)) rodeosQuery = rodeosQuery.gte('fecha', `${anio}-01-01`).lte('fecha', `${anio}-12-31`);
-        }
-        if (asociacion) rodeosQuery = rodeosQuery.ilike('asociacion', `%${asociacion}%`);
-
-        const { data: rodeos } = await rodeosQuery;
-        const rodeoIds = (rodeos || []).map(r => r.id);
-        if (rodeoIds.length === 0) {
-            res.setHeader('Content-Type', 'text/csv; charset=utf-8');
-            res.setHeader('Content-Disposition', 'attachment; filename="evaluaciones.csv"');
-            return res.send('\uFEFFClub;Asociación;Fecha;Estado;Casos;Sin desc.;Faltas;Deriv.;Jurados;Nota;Tiempo (días)\r\n');
-        }
-
-        const rodeoMap = {};
-        (rodeos || []).forEach(r => { rodeoMap[r.id] = r; });
-
-        let evQuery = supabase
-            .from('evaluaciones')
-            .select('id, rodeo_id, estado, nota_final, puntaje_final, created_at, fecha_decision_jefe')
-            .in('rodeo_id', rodeoIds)
-            .eq('es_historica_importacion', false);         // los registros históricos (solo Casos por WhatsApp) no son evaluaciones deportivas
-        if (estado) evQuery = evQuery.eq('estado', estado);
-
-        const { data: evs } = await evQuery;
-        if (!evs || evs.length === 0) {
-            res.setHeader('Content-Type', 'text/csv; charset=utf-8');
-            res.setHeader('Content-Disposition', 'attachment; filename="evaluaciones.csv"');
-            return res.send('\uFEFFClub;Asociación;Fecha;Estado;Casos;Sin desc.;Faltas;Deriv.;Jurados;Nota;Tiempo (días)\r\n');
-        }
-
-        const evIds = evs.map(e => e.id);
-        const { data: casos } = await supabase
-            .from('evaluacion_casos')
-            .select('evaluacion_id, resolucion_final, decision_analista, estado')
-            .in('evaluacion_id', evIds);
-
-        const { data: asigs } = await supabase
-            .from('asignaciones')
-            .select('id, rodeo_id, usuarios_pagados!inner(tipo_persona)')
-            .in('rodeo_id', rodeoIds)
-            .eq('estado', 'activo')
-            .neq('estado_designacion', 'rechazado')
-            .eq('tipo_persona', 'jurado'); // función con la que participó en ESA designación (no la vigente)
-
-        const juradosPorRodeo = {};
-        (asigs || []).forEach(a => { juradosPorRodeo[a.rodeo_id] = (juradosPorRodeo[a.rodeo_id] || 0) + 1; });
-
-        function q(v) {
-            const s = v == null ? '' : String(v);
-            return s.includes(';') || s.includes('"') || s.includes('\n') ? `"${s.replace(/"/g, '""')}"` : s;
-        }
+        const { evaluaciones, rodeoMap, casosPorEval, juradosPorRodeo } =
+            await cargarDatosExportEvaluaciones({ temporada, asociacion, estado });
 
         let csv = '\uFEFFClub;Asociación;Fecha;Estado;Casos;Sin desc.;Faltas;Deriv.;Jurados;Nota;Tiempo (días)\r\n';
-        evs.forEach(ev => {
-            const cs   = (casos || []).filter(c => c.evaluacion_id === ev.id);
+        evaluaciones.forEach(ev => {
+            const cs   = casosPorEval[ev.id] || [];
             const rodeo = rodeoMap[ev.rodeo_id] || {};
             const total  = cs.length;
             const sinD   = cs.filter(c => c.resolucion_final === 'sin_descuento').length;
@@ -720,7 +676,7 @@ router.get('/evaluaciones/exportar', async (req, res) => {
             let tiempo = '';
             if (ev.fecha_decision_jefe) tiempo = Math.round((new Date(ev.fecha_decision_jefe) - new Date(ev.created_at)) / 86400000);
 
-            csv += [q(rodeo.club), q(rodeo.asociacion), q(rodeo.fecha), q(ev.estado),
+            csv += [csvCampo(rodeo.club), csvCampo(rodeo.asociacion), csvCampo(rodeo.fecha), csvCampo(ev.estado),
                 total, sinD, faltas, deriv, jur,
                 ev.nota_final != null ? parseFloat(ev.nota_final).toFixed(2) : '', tiempo
             ].join(';') + '\r\n';
@@ -730,7 +686,7 @@ router.get('/evaluaciones/exportar', async (req, res) => {
         res.setHeader('Content-Disposition', 'attachment; filename="evaluaciones.csv"');
         res.send(csv);
     } catch (err) {
-        res.status(500).json({ error: err.message });
+        res.status(500).json({ error: 'No se pudo generar la exportación de evaluaciones: ' + err.message + '. No se generó ningún archivo.' });
     }
 });
 
@@ -810,74 +766,27 @@ router.get('/jurados', async (req, res) => {
 });
 
 // GET /api/admin/reportes/jurados/exportar — CSV
+// Release 3 (2026-12-07): mismas reglas que antes; datos completos desde
+// services/reportesEvaluacionTecnicaExport.js y errores explícitos (antes:
+// CSV con solo el encabezado cuando fallaba la consulta de asignaciones).
 router.get('/jurados/exportar', async (req, res) => {
     try {
         const { temporada, asociacion } = req.query;
+        const filas = await cargarDatosExportJurados({ temporada, asociacion });
 
-        let rodeosQuery = supabase.from('rodeos').select('id, club, asociacion, fecha');
-        if (temporada) {
-            const anio = parseInt(temporada);
-            if (!isNaN(anio)) rodeosQuery = rodeosQuery.gte('fecha', `${anio}-01-01`).lte('fecha', `${anio}-12-31`);
-        }
-        if (asociacion) rodeosQuery = rodeosQuery.ilike('asociacion', `%${asociacion}%`);
-
-        const { data: rodeos } = await rodeosQuery;
-        const rodeoIds = (rodeos || []).map(r => r.id);
-
-        const encabezado = 'Jurado;RUT;Categoría;Club;Asociación;Fecha;Nota;Puntaje;Calificación;Acepta;Rechaza;Fuente\r\n';
-        if (rodeoIds.length === 0) {
-            res.setHeader('Content-Type', 'text/csv; charset=utf-8');
-            res.setHeader('Content-Disposition', 'attachment; filename="jurados-evaluaciones.csv"');
-            return res.send('\uFEFF' + encabezado);
-        }
-
-        const rodeoMap = {};
-        (rodeos || []).forEach(r => { rodeoMap[r.id] = r; });
-
-        const { data: asigs } = await supabase
-            .from('asignaciones')
-            .select(`
-                id, rodeo_id,
-                usuario:usuarios_pagados(id, nombre_completo, rut, categoria),
-                nota:notas_rodeo(nota, puntaje_evaluacion, calificacion_cualitativa, fuente)
-            `)
-            .in('rodeo_id', rodeoIds)
-            .eq('estado', 'activo')
-            .neq('estado_designacion', 'rechazado')
-            .eq('tipo_persona', 'jurado'); // función con la que participó en ESA designación (no la vigente)
-
-        const asigIds = (asigs || []).map(a => a.id);
-        const { data: respuestas } = await supabase
-            .from('evaluacion_respuestas_jurado')
-            .select('asignacion_id, decision')
-            .in('asignacion_id', asigIds);
-
-        const respMap = {};
-        (respuestas || []).forEach(r => {
-            if (!respMap[r.asignacion_id]) respMap[r.asignacion_id] = { acepta: 0, rechaza: 0 };
-            respMap[r.asignacion_id][r.decision] = (respMap[r.asignacion_id][r.decision] || 0) + 1;
-        });
-
-        function q(v) {
-            const s = v == null ? '' : String(v);
-            return s.includes(';') || s.includes('"') || s.includes('\n') ? `"${s.replace(/"/g, '""')}"` : s;
-        }
-
-        let csv = '\uFEFF' + encabezado;
-        (asigs || []).filter(a => a.usuario).forEach(a => {
-            const usr  = a.usuario;
-            const rodeo = rodeoMap[a.rodeo_id] || {};
-            const nota  = Array.isArray(a.nota) ? a.nota[0] : a.nota;
-            const resp  = respMap[a.id] || { acepta: 0, rechaza: 0 };
-
+        let csv = '\uFEFFJurado;RUT;Categoría;Club;Asociación;Fecha;Nota;Puntaje;Calificación;Acepta;Rechaza;Fuente\r\n';
+        filas.forEach(({ usuario: usr, rodeo, nota, respuestas: resp, categoria_aplicada }) => {
             csv += [
-                q(usr.nombre_completo), q(usr.rut), q(usr.categoria),
-                q(rodeo.club), q(rodeo.asociacion), q(rodeo.fecha),
+                // Categoría (Release 3, decisión 2026-12-07): la aplicada en ESA
+                // designación (histórica); antes, la categoría actual de la persona.
+                // Sin dato histórico la celda queda vacía (nunca la actual).
+                csvCampo(usr.nombre_completo), csvCampo(usr.rut), csvCampo(categoria_aplicada),
+                csvCampo(rodeo.club), csvCampo(rodeo.asociacion), csvCampo(rodeo.fecha),
                 nota?.nota != null ? parseFloat(nota.nota).toFixed(2) : '',
                 nota?.puntaje_evaluacion ?? '',
-                q(nota?.calificacion_cualitativa ?? ''),
+                csvCampo(nota?.calificacion_cualitativa ?? ''),
                 resp.acepta, resp.rechaza,
-                q(nota?.fuente ?? '')
+                csvCampo(nota?.fuente ?? '')
             ].join(';') + '\r\n';
         });
 
@@ -885,7 +794,7 @@ router.get('/jurados/exportar', async (req, res) => {
         res.setHeader('Content-Disposition', 'attachment; filename="jurados-evaluaciones.csv"');
         res.send(csv);
     } catch (err) {
-        res.status(500).json({ error: err.message });
+        res.status(500).json({ error: 'No se pudo generar la exportación de jurados: ' + err.message + '. No se generó ningún archivo.' });
     }
 });
 

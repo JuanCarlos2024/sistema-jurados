@@ -106,9 +106,9 @@ Causas raíz (códigos usados en la tabla):
 | Hoja de Vida, pantalla (`hojavida/:id`) | C1, C3, C4, C5 | "Comparación vs pares" vacía para **los 57 jurados**; demás secciones vacías ante cualquier error | Crítica | **Publicado** `4427e89` | `hojavida.integridad.test.js` | R2 |
 | `services/situacionesEvaluacion` (compartido) | C1, C4 | Conteo **parcial** de situaciones si fallaba una página | Alta | **Publicado** `4427e89` (lanza siempre el error en todos sus consumidores) | `hojavida.integridad.test.js`, `evaluaciones.integridad.test.js` | R2 |
 | `rodeos/contadores-pendientes` y listado `rodeos/?priorizar_pendientes` | C1, C4 | **Panel de pendientes en 0**: hoy oculta 5 designaciones, 9 cartillas de jurado, 231 de delegado, 1 corrección y 292 rodeos con notas pendientes; la priorización del listado no marca ninguno | Crítica | **Publicado** `66a4ffc` (hotfix) | `rodeos.pendientes.integridad.test.js` | Hotfix |
-| `exportacion/rodeos` (Excel de rodeos) | C1, C4 | 14 consultas fallidas ignoradas | Alta | Pendiente | — | R3 |
-| `reportes/evaluaciones/exportar`, `reportes/jurados/exportar` | C1, C4 | Excel 200 pese a consultas fallidas | Alta | Pendiente | — | R3 |
-| `dashboard/desempeno` | C1, C4 | Notas como "sin registrar" | Alta | Pendiente | — | R3 |
+| `exportacion/rodeos` (Excel de rodeos) y filtros compartidos de Rodeos | C1, C3, C4 | Con filtros de estado del jurado/designaciones/cartillas: Excel **vacío** (0 de 452/417/41 filas); pre-consultas de filtros sin paginar y con errores ignorados | Alta | Corregido **local** (R3, sin commit; pendiente de autorización) | `release3.integridadAdministrativa.test.js` | R3 |
+| `reportes/evaluaciones/exportar`, `reportes/jurados/exportar` (CSV) | C1, C3, C4 | CSV 200 con **solo el encabezado** en 2026 (0 de 387 evaluaciones y 0 de 467 filas de jurados) | Alta | Corregido **local** (R3, sin commit; pendiente de autorización) | `release3.integridadAdministrativa.test.js` | R3 |
+| `dashboard/desempeno` | C1, C3, C4, C5 | Temporada/año: **0 notas** y promedios vacíos para las 76 personas; corte en 1000 asignaciones sin paginar; un promedio mal redondeado (6,075 → 6,07) | Alta | Corregido **local** (R3, sin commit; pendiente de autorización) | `release3.integridadAdministrativa.test.js` | R3 |
 | `reportes/bonos-por-persona` | C1 | HTTP 500 | Media | Pendiente | — | R4 |
 | `reportes/evaluaciones`, `reportes/jurados` | C1 | HTTP 500 | Media | Pendiente | — | R4 |
 | `evaluaciones/` y `/exportar` (búsqueda e historial) | C1 | HTTP 500 | Alta | Pendiente | — | R4 |
@@ -118,7 +118,9 @@ Causas raíz (códigos usados en la tabla):
 | Consultas del período sin paginar (otros módulos) | C3 | Truncamiento silencioso cuando `asignaciones` supere 1000 filas (unos 2 meses al ritmo actual) | Alta | Pendiente | — | R4 |
 | Planilla de pagos `exportacion/resumen-mensual` — inclusión histórica | Regla de negocio, C4 | Excluía a las personas hoy inactivas: 14 designaciones pagables de 7 personas ($5.425.000 base, $4.868.883 líquido) | Alta | **Publicado** `c5d928d` | `exportacion.resumenMensual.historico.test.js` | Planilla |
 | Planilla de pagos `exportacion/resumen-mensual` — rendimiento | C6 | 200 a 222 consultas y 33 a 37 s por mes | Media | Pendiente | — | R5 |
-| `dashboard` (carga de usuarios) | Regla de negocio | Carga solo usuarios activos: una persona hoy inactiva puede faltar en estadísticas de períodos pasados | Media | Pendiente (hallazgo 2026-12-07) | — | R3 |
+| `dashboard/desempeno` (personas) | Regla de negocio (aprobada) | Excluía a las personas hoy inactivas: 7 personas con salidas y notas en 2026 | Media | Corregido **local** (R3, sin commit; pendiente de autorización) | `release3.integridadAdministrativa.test.js` | R3 |
+| `rodeos/contadores-pendientes` y "Priorizar pendientes" **con filtros** | C1 | Con filtros de estado del jurado o cartillas respondían 500 | Media | Corregido **local** (R3, función compartida) | `release3.integridadAdministrativa.test.js` | R3 |
+| Listado `rodeos/` (sin "Priorizar") **con filtros** de cientos de rodeos | C1 | Responde 500 explícito (no silencioso) | Media | Pendiente | — | R4 |
 | `historial-designaciones` (pantalla y exportar) | C6 | 27 consultas, 6 a 7 s | Baja | Pendiente | — | R5 |
 | Sin problema detectado | — | `reportes/resumen-mensual`, `detalle-jurado`, `por-*`; `exportacion/bonos`, `pendientes`, `resumen-jurados`, `detalle-jurado`; `bonos/`; `rodeos/` (página); `asignaciones/pendientes/lista`; `reporte-cartillas`; `reporte-movimiento-rienda`; `informe-gestion/datos` | — | — | — | — |
 | No evaluado | — | `reportes/detalle-asociacion`, `casos/`, `exportacion/agregado` (requieren parámetros específicos) | — | — | — | R4 |
@@ -191,3 +193,32 @@ Causas raíz (códigos usados en la tabla):
   - La retención es un único porcentaje actual (15,25 %, vigente desde el 02/04/2026), sin historial. Si cambia, las planillas de meses anteriores se recalcularán con el nuevo valor.
   - La planilla redondea la retención por fila, mientras que el cálculo oficial por persona redondea sobre el bruto agregado. Puede haber diferencias de pesos entre ambos.
   - Siguen vigentes los riesgos ya descritos: el monto de `aprobado_auto` y la recuperación `monto_aprobado || monto_solicitado`.
+
+## Release 3 — Integridad administrativa (local, **sin commit**; pendiente de autorización)
+- **Causa común:** C1 (`.in()` de cientos de IDs), C3 (lecturas sin paginar) y C4 (errores ignorados) en exportaciones y en el dashboard.
+- **Cambios:**
+  - `services/reportesEvaluacionTecnicaExport.js` (nuevo): carga completa de los CSV de Evaluaciones y Jurados.
+  - `routes/admin/reportes.js`: las dos exportaciones usan esa carga y responden 500 sin archivo ante un error.
+  - `routes/admin/dashboard.js`: `/desempeno` con paginación, lotes, personas inactivas en los indicadores históricos (la dotación activa `sin_salidas` sigue siendo solo de activos), campo informativo `activo` y redondeo exacto.
+  - `services/rodeosListado.js`: pre-consultas de filtros completas y con errores explícitos; `construirConsultaRodeosFiltrada` y `leerRodeosFiltrados` (lectura por lotes o paginada, exclusión en memoria, orden fecha desc / id asc); `obtenerTodosLosIdsFiltrados` usa esa lectura.
+  - `services/exportacion.js`: el Excel de Rodeos usa `leerRodeosFiltrados`.
+  - `routes/admin/rodeos.js`: "Priorizar pendientes" lee la página por id.
+  - Fixture `postgrestLimitado`: soporte de `is`, `ilike`, `not in` y `or`.
+- **Validación en producción (solo lectura):**
+  - CSV de Evaluaciones 2026: 387/387 líneas iguales al SQL independiente (MD5).
+  - CSV de Jurados: 467/467 líneas iguales al SQL.
+  - Dashboard año 2026: 83/83 personas iguales al SQL (salidas, evaluaciones, promedio), con 392 notas y promedio general 5,48.
+  - Excel de Rodeos: conteos iguales al SQL con todos los filtros; los casos que ya funcionaban mantienen el mismo contenido y la misma secuencia de fechas (solo cambia el desempate entre rodeos de la misma fecha).
+  - Contadores sin filtro: idénticos (458 / 7 / 10 / 249 / 1 / 307).
+- **Pruebas:** 33 nuevas (27 fallan con el código anterior). Suite completa: 227/227 suites, 5.113 pruebas.
+- **Decisiones aplicadas (2026-12-07):**
+  - **CSV de Jurados, columna "Categoría":** ahora es la categoría **aplicada en cada designación** (`asignaciones.categoria_aplicada`): la categoría histórica congelada al designar, la misma usada para el pago. Antes era la categoría actual de la persona.
+    - Confiabilidad en producción: 467/467 designaciones de jurado con valor (A, B o C) y 464/467 con un valor diario igual a la tarifa de esa categoría (las 3 restantes son valores medios o dobles de la misma categoría).
+    - De las 63 designaciones (12 personas) en que difiere de la categoría actual, 53 se explican por un cambio de categoría registrado después del rodeo; 5 son de 2 personas sin historial de cambios registrado; y 5 son rodeos posteriores a un cambio que conservaron la categoría con la que fueron designados y pagados.
+    - Sin dato, la celda queda vacía; nunca se usa la categoría actual como reemplazo. Único consumidor: el botón "Exportar CSV" de Reportes de Evaluación. Pendiente para el Release 4: la pantalla `reportes/jurados` sigue mostrando la categoría actual.
+  - **Dashboard, categorías:** se mantiene la agrupación por categoría **actual** (mismo criterio que la Matriz de Participación), declarada en una nota metodológica en la pantalla y en el campo `metodologia` de la respuesta. Mejora futura: consultar por categoría actual o histórica.
+  - **Alertas de sobre o subutilización (operativas):** excluyen a las personas hoy inactivas, y su umbral se calcula con el promedio de salidas de las personas **activas** de cada categoría. Es el mismo grupo de referencia que tenían antes del Release 3, cuando las inactivas no se cargaban, así que la metodología y los umbrales no cambian. Los indicadores históricos del período sí las incluyen. Las alertas "sin evaluar" y "nota baja" no cambian.
+  - **Listado normal de Rodeos con filtros de cientos de rodeos:** el HTTP 500 **ya existía** en `origin/main` (los archivos de Rodeos no cambiaron entre `4427e89` y `fa00d9e`) y el Release 3 no lo empeora. El listado sin filtros y con filtros acotados queda idéntico byte a byte (5 casos). Es la prioridad 1 del Release 4.
+
+## Diagnóstico financiero complementario
+Propuesta en `docs/PROPUESTA-DIAGNOSTICO-FINANCIERO-2026-12-07.md` (no implementada): historial de porcentajes de retención con vigencia, registro de liquidaciones congeladas, unificación del redondeo y advertencias al generar planillas.

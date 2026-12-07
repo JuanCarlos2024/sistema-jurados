@@ -3,7 +3,7 @@ const supabase = require('../config/supabase');
 const { calcularResumenMensual, obtenerRetencion } = require('./calculo');
 const { seleccionarPaginado, seleccionarPorLotes } = require('./consultaPorLotes');
 const {
-    construirQueryRodeosFiltrada, cargarStatsAsignacionesPorRodeo, cargarIndicadoresAdjuntosPorRodeo, cargarNotasPorRodeo,
+    leerRodeosFiltrados, cargarStatsAsignacionesPorRodeo, cargarIndicadoresAdjuntosPorRodeo, cargarNotasPorRodeo,
     cargarEstadoCartillaDelegadoUnificadoPorRodeo, cargarEstadoCartillaJuradoUnificadoPorRodeo, cargarNotaAreaDeportivaPorRodeo
 } = require('./rodeosListado');
 
@@ -377,10 +377,13 @@ function generarCSV(headers, filas) {
 async function exportarRodeos(filtros, res) {
     const { año, mes } = filtros;
 
-    const { query, vacioPorFiltro } = await construirQueryRodeosFiltrada(
+    // Release 3 (2026-12-07): antes el error de esta consulta se ignoraba y,
+    // con filtros de estado del jurado/designaciones/cartillas, el
+    // `.in('id', ~450 IDs)` fallaba → Excel VACÍO con HTTP 200. Ahora la
+    // lectura es completa (lotes/paginada) y cualquier error cancela el archivo.
+    const { rodeos } = await leerRodeosFiltrados(
         filtros, 'id, club, asociacion, fecha, tipo_rodeo_nombre, duracion_dias, estado'
     );
-    const { data: rodeos } = vacioPorFiltro ? { data: [] } : await query;
 
     const ids = (rodeos || []).map(r => r.id);
     // Stats de asignaciones (pago total + jurados/estado de designación),

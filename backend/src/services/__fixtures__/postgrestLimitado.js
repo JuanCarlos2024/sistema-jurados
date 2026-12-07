@@ -7,6 +7,23 @@
 //   · relaciones embebidas: `tabla!inner(...)` (filtra) y `tabla(...)` (left join)
 //     para `rodeos` y `usuarios_pagados`;
 //   · count=exact, single/maybeSingle y fallos inyectables por tabla/llamada.
+// `%texto%` sin distinguir mayúsculas (como ILIKE).
+function patronIlike(p) {
+    const esc = String(p).split('%').map(x => x.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('.*');
+    return new RegExp('^' + esc + '$', 'i');
+}
+// Divide "a.eq.1,b.in.(x,y)" por comas de primer nivel (no dentro de paréntesis).
+function dividirOr(expr) {
+    const partes = []; let prof = 0, act = '';
+    for (const ch of String(expr)) {
+        if (ch === '(') prof++;
+        if (ch === ')') prof--;
+        if (ch === ',' && prof === 0) { partes.push(act); act = ''; } else act += ch;
+    }
+    if (act) partes.push(act);
+    return partes;
+}
+
 function crearPostgrestLimitado(tablas, { maxRows = 1000, maxIdsIn = 390, fallarEn = null } = {}) {
     const consultas = [];
     const indices = {};
@@ -36,6 +53,32 @@ function crearPostgrestLimitado(tablas, { maxRows = 1000, maxIdsIn = 390, fallar
                 st.maxIn = Math.max(st.maxIn, vals.length);
                 if (vals.length > maxIdsIn) st.overflow = true;
                 const s = new Set(vals); st.filtros.push(f => s.has(valor(f, c))); return b;
+            },
+            // Release 3: filtros usados por los filtros de Rodeos. Las listas en
+            // `not in` / `or(... in.(…))` cuentan para el límite como un `.in()`.
+            is(c, v) { st.filtros.push(f => (valor(f, c) ?? null) === v); return b; },
+            ilike(c, patron) { const re = patronIlike(patron); st.filtros.push(f => re.test(String(valor(f, c) ?? ''))); return b; },
+            not(c, op, lista) {
+                if (op !== 'in') throw new Error('fixture: not() solo soporta "in"');
+                const vals = String(lista).replace(/^\(|\)$/g, '').split(',').filter(Boolean);
+                st.maxIn = Math.max(st.maxIn, vals.length);
+                if (vals.length > maxIdsIn) st.overflow = true;
+                const s = new Set(vals); st.filtros.push(f => !s.has(valor(f, c))); return b;
+            },
+            or(expr) {
+                const conds = dividirOr(expr).map(t => {
+                    const m = /^([\w.]+)\.(eq|is|ilike|in)\.(.*)$/.exec(t);
+                    if (!m) throw new Error('fixture: condición or() no soportada: ' + t);
+                    const [, col, op, v] = m;
+                    if (op === 'eq') return f => String(valor(f, col)) === v;
+                    if (op === 'is') return f => (valor(f, col) ?? null) === (v === 'null' ? null : v);
+                    if (op === 'ilike') { const re = patronIlike(v); return f => re.test(String(valor(f, col) ?? '')); }
+                    const vals = v.replace(/^\(|\)$/g, '').split(',').filter(Boolean);
+                    st.maxIn = Math.max(st.maxIn, vals.length);
+                    if (vals.length > maxIdsIn) st.overflow = true;
+                    const s = new Set(vals); return f => s.has(valor(f, col));
+                });
+                st.filtros.push(f => conds.some(fn => fn(f))); return b;
             },
             order(c, o) { st.orden.push({ c, asc: !(o && o.ascending === false) }); return b; },
             range(a, z) { st.rango = [a, z]; return b; },
