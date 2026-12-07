@@ -1791,35 +1791,45 @@ async function cargarHistorialRecienteBatch(juradoIds) {
     const idsUnicos = [...new Set((juradoIds || []).filter(Boolean))];
     if (idsUnicos.length === 0) return new Map();
 
-    let todasAsigs = [];
-    {
-        let offset = 0;
-        while (true) {
-            const { data, error } = await supabase
-                .from('asignaciones')
-                .select('id, usuario_pagado_id, rodeo_id, created_at, rodeos(club, asociacion, fecha)')
-                .in('usuario_pagado_id', idsUnicos)
-                .neq('estado', 'anulado')
-                .order('created_at', { ascending: false })
-                .range(offset, offset + PAGINA - 1);
-            if (error) throw new Error('No se pudo cargar historial reciente: ' + error.message);
-            const filas = data || [];
-            todasAsigs = todasAsigs.concat(filas);
-            if (filas.length < PAGINA) break;
-            offset += PAGINA;
-        }
+    // Hotfix 2026-12-02 ("Modificar jurado" → HTTP 500): las notas de TODO el
+    // historial de los ~59 candidatos se pedían en un solo `.in()` de ~420
+    // asignaciones (URL de 16,7 KB → UND_ERR_HEADERS_OVERFLOW en Node). Ahora
+    // ambas consultas van por lotes (consultaPorLotes.js, paginación completa
+    // por id con verificación de total) y cualquier error se propaga — nunca
+    // un historial o una nota parcial. Misma semántica que antes: estado !=
+    // 'anulado' (neq de PostgREST: excluye NULL, igual que antes), las 4 más
+    // recientes por created_at DESC; a igual created_at se desempata por id
+    // (antes dependía del orden físico, y la paginación por offset sobre un
+    // orden no único podía repetir/saltar filas entre páginas).
+    let todasAsigs;
+    try {
+        todasAsigs = await seleccionarPorLotes({
+            construirConsulta: (opc) => supabase.from('asignaciones')
+                .select('id, usuario_pagado_id, rodeo_id, created_at, rodeos(club, asociacion, fecha)', opc)
+                .neq('estado', 'anulado'),
+            columna: 'usuario_pagado_id', ids: idsUnicos, ordenarPor: 'id', tamanoPagina: PAGINA
+        });
+    } catch (e) {
+        throw new Error('No se pudo cargar historial reciente: ' + e.message);
     }
+    // created_at DESC (cronológico, timestamps ISO comparables como texto);
+    // el id solo desempata timestamps idénticos (nunca es criterio cronológico).
+    const desc = (x, y) => (x < y ? 1 : x > y ? -1 : 0);
+    todasAsigs.sort((a, b) => desc(String(a.created_at || ''), String(b.created_at || '')) || desc(String(a.id), String(b.id)));
 
     const notasPorAsignacion = new Map();
-    if (todasAsigs.length > 0) {
-        const idsAsig = todasAsigs.map(a => a.id);
-        const { data: notasRaw, error: errNotas } = await supabase
-            .from('notas_rodeo').select('asignacion_id, nota').in('asignacion_id', idsAsig);
-        if (errNotas) throw new Error('No se pudo cargar notas para historial reciente: ' + errNotas.message);
-        for (const n of (notasRaw || [])) notasPorAsignacion.set(n.asignacion_id, n.nota);
+    let notasRaw;
+    try {
+        notasRaw = await seleccionarPorLotes({
+            construirConsulta: (opc) => supabase.from('notas_rodeo').select('asignacion_id, nota', opc),
+            columna: 'asignacion_id', ids: todasAsigs.map(a => a.id), ordenarPor: 'id', tamanoPagina: PAGINA
+        });
+    } catch (e) {
+        throw new Error('No se pudo cargar notas para historial reciente: ' + e.message);
     }
+    for (const n of notasRaw) notasPorAsignacion.set(n.asignacion_id, n.nota);   // notas_rodeo.asignacion_id es UNIQUE
 
-    // todasAsigs ya viene ORDER BY created_at DESC (global) — filtrar por
+    // todasAsigs queda ordenado por created_at DESC (global) — filtrar por
     // jurado preserva ese orden relativo, así que las primeras 4 que se
     // encuentren para cada jurado_id YA son sus 4 más recientes.
     const historialPorJurado = new Map();

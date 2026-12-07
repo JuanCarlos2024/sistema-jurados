@@ -1371,8 +1371,10 @@ function conservandoScroll(fn) {
 
 function renderBarraRevision(modo) {
     const f = filtroRevision[modo];
-    const c = prvContadores(detallePorModo(modo));
-    const conteoChip = { todos: c.total, pendientes: c.pendientes, confirmados: c.confirmados, modificados: c.modificados, advertencias: c.con_advertencias, sin_jurado: c.sin_jurado };
+    // Hotfix 2026-12-02: un número para CADA filtro de PRV_FILTROS_ESTADO,
+    // calculado con la misma condición del filtro (antes el mapa manual
+    // omitía "Sin confirmación registrada" y "Aplicados a Rodeos" → undefined).
+    const conteoChip = prvConteoPorFiltro(detallePorModo(modo));
     return `<div class="rev-barra">
         <input type="search" class="form-control" id="rev-busqueda-${modo}" value="${sanitizar(f.texto)}"
                placeholder="Buscar club, asociación, tipo de rodeo o jurado..." oninput="cambiarBusquedaRevision('${modo}', this.value)" aria-label="Buscar en la propuesta">

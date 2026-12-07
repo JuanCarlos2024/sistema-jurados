@@ -119,8 +119,19 @@ function prvContadores(detalle) {
     };
 }
 
+// Cantidad de filas de CADA filtro de PRV_FILTROS_ESTADO, con la MISMA
+// condición `cumple` que usa el filtro: el número del botón coincide siempre
+// con las filas que muestra al pulsarlo, y un filtro nuevo nunca queda sin
+// contador (hotfix 2026-12-02: "Sin confirmación registrada (undefined)").
+function prvConteoPorFiltro(detalle) {
+    const filas = detalle || [];
+    const conteo = {};
+    for (const [clave, def] of Object.entries(PRV_FILTROS_ESTADO)) conteo[clave] = filas.filter(def.cumple).length;
+    return conteo;
+}
+
 const _prvExports = {
     prvNormalizar, prvJuradoEfectivoId, prvAdvertenciasMotor, prvEstadoVisual, prvTextoBuscable,
-    prvCoincideTexto, prvFiltrar, prvContadores, PRV_FILTROS_ESTADO,
+    prvCoincideTexto, prvFiltrar, prvContadores, prvConteoPorFiltro, PRV_FILTROS_ESTADO,
 };
 if (typeof module !== 'undefined' && module.exports) { module.exports = _prvExports; }

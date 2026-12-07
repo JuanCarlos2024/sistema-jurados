@@ -38,6 +38,7 @@ const {
 const { generarSimulacionGlobal } = require('../../services/motorPropuestaDesignacionGlobal');
 // Incidente 2026-11-25 — errores internos del dry-run: detalle solo en logs.
 const { construirRespuestaErrorInterno } = require('../../services/erroresSeguros');
+const { seleccionarPorLotes } = require('../../services/consultaPorLotes');
 const { claveClubAsociacion, sugerirComunaParaClub, normalizarClub, normalizarAsociacionClub } = require('../../services/clubUbicaciones');
 const { clasificarJurado } = require('../../services/diagnosticoJurados');
 // Auditoría de elegibilidad (Etapa B) — mismo estado de 3 niveles que ahora
@@ -1114,23 +1115,29 @@ router.get('/propuestas', async (req, res) => {
     if (!propuestas || propuestas.length === 0) return res.json({ propuestas: [] });
 
     const ids = propuestas.map(p => p.id);
-    const { data: detalles, error: errD } = await supabase
-        .from('propuestas_designacion_detalle')
-        .select('id, propuesta_id, rodeo_id, jurado_id_seleccionado, estado_revision')
-        .in('propuesta_id', ids);
-    if (errD) return res.status(500).json({ error: errD.message });
-
+    // Hotfix 2026-12-02: detalles de TODAS las propuestas (crece ~30 filas por
+    // propuesta) por lotes y paginados — sin paginar, al superar 1000 filas la
+    // API cortaba en silencio y los resúmenes quedaban incompletos.
     const porPropuesta = {};
-    for (const d of (detalles || [])) {
-        if (!porPropuesta[d.propuesta_id]) porPropuesta[d.propuesta_id] = [];
-        porPropuesta[d.propuesta_id].push(d);
+    let aplicacionPorPropuesta;
+    try {
+        const detalles = await seleccionarPorLotes({
+            construirConsulta: (opc) => supabase.from('propuestas_designacion_detalle')
+                .select('id, propuesta_id, rodeo_id, jurado_id_seleccionado, estado_revision', opc),
+            columna: 'propuesta_id', ids, ordenarPor: 'id'
+        });
+        for (const d of detalles) {
+            if (!porPropuesta[d.propuesta_id]) porPropuesta[d.propuesta_id] = [];
+            porPropuesta[d.propuesta_id].push(d);
+        }
+        // Mismo cálculo batch que usa GET /propuestas/:id y DELETE /propuestas/:id
+        // (calcularAplicacionReal) — así "Eliminar" en el listado usa EXACTAMENTE
+        // el mismo criterio de procedencia real (vía auditoría), sin duplicar
+        // lógica ni generar una consulta por fila (N+1).
+        aplicacionPorPropuesta = await calcularAplicacionReal(porPropuesta);
+    } catch (e) {
+        return res.status(500).json({ error: 'No se pudo cargar el listado de propuestas: ' + e.message });
     }
-
-    // Mismo cálculo batch que usa GET /propuestas/:id y DELETE /propuestas/:id
-    // (calcularAplicacionReal) — así "Eliminar" en el listado usa EXACTAMENTE
-    // el mismo criterio de procedencia real (vía auditoría), sin duplicar
-    // lógica ni generar una consulta por fila (N+1).
-    const aplicacionPorPropuesta = await calcularAplicacionReal(porPropuesta);
 
     res.json({
         propuestas: propuestas.map(p => ({
@@ -1189,12 +1196,22 @@ async function calcularAplicacionReal(detallesPorPropuesta) {
         return resultado;
     }
 
-    const { data: asigConDetalle } = await supabase
-        .from('asignaciones')
-        .select('propuesta_detalle_id')
-        .in('propuesta_detalle_id', [...detalleIdsGlobalSet]);
+    // Hotfix 2026-12-02: por lotes y con el error PROPAGADO. Antes un solo
+    // `.in()` con los detalles de TODAS las propuestas (crece cada semana;
+    // ya ~140 IDs) cuyo error se ignoraba → todas las propuestas parecían
+    // "no aplicadas" (y "Eliminar" quedaba habilitado). Los llamadores
+    // responden 500 con el motivo.
+    let asigConDetalle;
+    try {
+        asigConDetalle = await seleccionarPorLotes({
+            construirConsulta: (opc) => supabase.from('asignaciones').select('propuesta_detalle_id', opc),
+            columna: 'propuesta_detalle_id', ids: [...detalleIdsGlobalSet], ordenarPor: 'id'
+        });
+    } catch (e) {
+        throw new Error('No se pudo verificar la aplicación a Rodeos: ' + e.message);
+    }
 
-    const detalleIdsConAsignacion = new Set((asigConDetalle || []).map(a => a.propuesta_detalle_id));
+    const detalleIdsConAsignacion = new Set(asigConDetalle.map(a => a.propuesta_detalle_id));
 
     for (const [propuestaId, aplicables] of Object.entries(aplicablesPorPropuesta)) {
         const detalleIdsAplicables = [...new Set(aplicables.filter(d => d.id).map(d => d.id))];
@@ -1305,7 +1322,8 @@ router.get('/propuestas/:id', async (req, res) => {
     const juradoIds = [...new Set((detalles || []).flatMap(d => [d.jurado_id_propuesto, d.jurado_id_seleccionado]).filter(Boolean))];
     const juradoPorId = {};
     if (juradoIds.length > 0) {
-        const { data: jurados } = await supabase.from('usuarios_pagados').select('id, nombre_completo, categoria, asociacion, comuna').in('id', juradoIds);
+        const { data: jurados, error: errJurados } = await supabase.from('usuarios_pagados').select('id, nombre_completo, categoria, asociacion, comuna').in('id', juradoIds);
+        if (errJurados) return res.status(500).json({ error: 'No se pudieron cargar los jurados de la propuesta: ' + errJurados.message });
         (jurados || []).forEach(j => { juradoPorId[j.id] = j; });
     }
     // Categoría junto al nombre (solo presentación): registro histórico
@@ -1415,7 +1433,12 @@ router.get('/propuestas/:id', async (req, res) => {
     // (ni se agrega) un estado nuevo en la CHECK de `propuestas_designacion`.
     // Misma fuente de verdad que usa DELETE /propuestas/:id para bloquear la
     // eliminación de una propuesta ya aplicada (ver detectarAplicacionReal).
-    const infoAplicacion = await detectarAplicacionReal(propuesta.id, detalles || []);
+    let infoAplicacion;
+    try {
+        infoAplicacion = await detectarAplicacionReal(propuesta.id, detalles || []);
+    } catch (e) {
+        return res.status(500).json({ error: e.message });
+    }
 
     res.json({
         propuesta: {
@@ -1520,13 +1543,22 @@ router.delete('/propuestas/:id', async (req, res) => {
 
     // Resumen del detalle ANTES de borrar — para la auditoría (datos_anteriores)
     // y también la fuente para verificar si ya fue aplicada a Rodeos.
-    const { data: detallesPrevios } = await supabase
+    // Hotfix 2026-12-02: un error en estas lecturas ya NO se interpreta como
+    // "sin detalle / no aplicada" (habilitaba el borrado) — se informa y no
+    // se elimina nada.
+    const { data: detallesPrevios, error: errPrevios } = await supabase
         .from('propuestas_designacion_detalle')
         .select('id, rodeo_id, jurado_id_seleccionado, estado_revision')
         .eq('propuesta_id', req.params.id);
+    if (errPrevios) return res.status(500).json({ error: 'No se pudo verificar el detalle de la propuesta: ' + errPrevios.message });
     const resumenPrevio = resumenPropuesta(detallesPrevios || []);
 
-    const infoAplicacion = await detectarAplicacionReal(req.params.id, detallesPrevios || []);
+    let infoAplicacion;
+    try {
+        infoAplicacion = await detectarAplicacionReal(req.params.id, detallesPrevios || []);
+    } catch (e) {
+        return res.status(500).json({ error: e.message });
+    }
     if (infoAplicacion.algunaAplicada) {
         return res.status(409).json({ error: 'Esta propuesta ya fue aplicada total o parcialmente a Rodeos y no puede eliminarse como borrador.' });
     }
@@ -1705,8 +1737,11 @@ router.post('/propuestas/:id/aplicar', async (req, res) => {
         // conflicto, son un hecho ya consumado — y el resto se aplica en UN
         // solo lote atómico, nunca fila por fila.
         const detalleIds = aplicables.map(d => d.id);
-        const { data: yaAplicadasRows } = await supabase
+        // Hotfix 2026-12-02: un error aquí ya NO se interpreta como "ninguna
+        // aplicada" — se informa y no se aplica nada.
+        const { data: yaAplicadasRows, error: errYaAplicadas } = await supabase
             .from('asignaciones').select('propuesta_detalle_id').in('propuesta_detalle_id', detalleIds);
+        if (errYaAplicadas) return res.status(500).json({ error: 'No se pudo verificar qué filas ya fueron aplicadas: ' + errYaAplicadas.message });
         const detalleIdsYaAplicados = new Set((yaAplicadasRows || []).map(a => a.propuesta_detalle_id));
         const pendientesDeAplicar = aplicables.filter(d => !detalleIdsYaAplicados.has(d.id));
 

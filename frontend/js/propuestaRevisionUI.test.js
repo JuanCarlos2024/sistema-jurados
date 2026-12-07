@@ -152,3 +152,27 @@ describe('propuesta-designacion.html — contexto conservado tras editar', () =>
         expect(html).toMatch(/placeholder="Buscar club, asociación, tipo de rodeo o jurado\.\.\."/);
     });
 });
+
+// ─── Hotfix 2026-12-02: "Sin confirmación registrada (undefined)" /
+// "Aplicados a Rodeos (undefined)" en los filtros de la propuesta. ─────────
+describe('prvConteoPorFiltro — un número para CADA filtro, igual a sus filas visibles', () => {
+    const { prvConteoPorFiltro, prvFiltrar, PRV_FILTROS_ESTADO } = require('./propuestaRevisionUI');
+    const filas = [
+        { id: 'a', estado_revision: 'PENDIENTE', jurado_id_propuesto: 'j1' },
+        { id: 'b', estado_revision: 'ACEPTADO', jurado_id_propuesto: 'j2', jurado_id_seleccionado: 'j2', aplicacion_real: { aplicada: true } },
+        { id: 'c', estado_revision: 'MODIFICADO', jurado_id_propuesto: 'j3', jurado_id_seleccionado: 'j4' },
+        { id: 'd', estado_revision: 'SIN_JURADO' },
+        { id: 'e', estado_revision: 'ACEPTADO', jurado_id_propuesto: 'j5', jurado_id_seleccionado: 'j5', decision_evidencia: null, metricas_json: { advertencias_aceptadas: [{ tipo: 'FINDE_CONSECUTIVO' }] } }
+    ];
+    test.each([['propuesta guardada/aplicada', filas], ['propuesta recién simulada (sin evidencia ni aplicación)', filas.map(({ aplicacion_real, ...r }) => r)], ['sin filas', []]])('%s', (_n, datos) => {
+        const conteo = prvConteoPorFiltro(datos);
+        expect(Object.keys(conteo).sort()).toEqual(Object.keys(PRV_FILTROS_ESTADO).sort());
+        for (const clave of Object.keys(PRV_FILTROS_ESTADO)) {
+            expect(typeof conteo[clave]).toBe('number');
+            expect([clave, conteo[clave]]).toEqual([clave, prvFiltrar(datos, { estado: clave, texto: '' }).visibles.length]);
+        }
+    });
+    test('"Aplicados a Rodeos" cuenta las filas con aplicación real', () => {
+        expect(prvConteoPorFiltro(filas).aplicados).toBe(1);
+    });
+});
