@@ -39,7 +39,11 @@ router.get('/resumen', async (req, res) => {
     // Lógica movida a services/rodeosListado.js — fuente ÚNICA, reutilizada
     // también por la exportación a Excel de Rodeos (columnas Cartilla
     // Jurado/Cartilla Delegado/Video). Mismo resultado exacto que antes.
-    const [result, cdUnif, cjUnif] = await Promise.all([
+    // Hotfix 2026-12-07: las fuentes ahora propagan sus errores — se informa
+    // el motivo en vez de dejar la petición colgada o devolver indicadores vacíos.
+    let result, cdUnif, cjUnif;
+    try {
+    [result, cdUnif, cjUnif] = await Promise.all([
         cargarIndicadoresAdjuntosPorRodeo(ids),
         // PRIORIDAD 1 (Panel de Gestión Deportiva) — estado real unificado
         // (digital + adjunto, delegado vigente). Campo ADITIVO
@@ -49,6 +53,9 @@ router.get('/resumen', async (req, res) => {
         cargarEstadoCartillaDelegadoUnificadoPorRodeo(ids),
         cargarEstadoCartillaJuradoUnificadoPorRodeo(ids)
     ]);
+    } catch (e) {
+        return res.status(500).json({ error: 'No se pudieron cargar los indicadores de cartillas: ' + e.message });
+    }
     Object.keys(result).forEach(id => {
         result[id].cartilla_delegado_unificado = cdUnif[id] || null;
         result[id].cartilla_jurado_unificado = cjUnif[id] || null;

@@ -19,6 +19,34 @@
 // ═════════════════════════════════════════════════════════════════════════
 const supabase = require('../config/supabase');
 const { resolverFiltroTemporadaRodeos } = require('./temporadas');
+const { seleccionarPorLotes, seleccionarPaginado } = require('./consultaPorLotes');
+
+// ─── Hotfix 2026-12-07 (Panel de pendientes en 0) ─────────────────────────
+// calcularPendientesPorRodeo() y sus cargadores pedían `.in('id'|'rodeo_id',
+// TODOS los rodeos)` (~458 IDs → cabeceras > 16 KB en Node) e IGNORABAN el
+// error: el panel mostraba 0 en todos los contadores y la priorización del
+// listado no marcaba ningún pendiente. Ahora:
+//   · con lista de rodeos → por lotes de 150 (paginados, con total verificado);
+//   · modo global (rodeoIds = null) → paginación completa (sin el corte
+//     silencioso de 1000 filas de la API);
+//   · cualquier error se PROPAGA con el nombre de la consulta — nunca se
+//     interpreta como "sin datos" ni como "0 pendientes".
+// Mismas consultas, filtros y reglas de "pendiente" que antes.
+async function leerFilas(prefijo, construirConsulta, columna, ids) {
+    try {
+        if (Array.isArray(ids)) return await seleccionarPorLotes({ construirConsulta, columna, ids, ordenarPor: 'id' });
+        return await seleccionarPaginado({ construirConsulta, ordenarPor: 'id' });
+    } catch (e) {
+        throw new Error(`${prefijo}: ${e.message}`);
+    }
+}
+// Orden cronológico por timestamp (texto ISO); el id solo desempata
+// timestamps idénticos — nunca se usa como criterio cronológico.
+const porCreatedAt = (asc) => (a, b) => {
+    const x = String(a.created_at || ''), y = String(b.created_at || '');
+    const c = x < y ? -1 : x > y ? 1 : (String(a.id) < String(b.id) ? -1 : String(a.id) > String(b.id) ? 1 : 0);
+    return asc ? c : -c;
+};
 
 // ─── Helper: intersectar arrays de IDs para filtros complejos ─────────────
 function intersectIds(current, newIds) {
@@ -381,11 +409,11 @@ async function cargarStatsAsignacionesPorRodeo(rodeoIds) {
     });
     if (!rodeoIds || rodeoIds.length === 0) return {};
 
-    const { data: asigs } = await supabase
+    const asigs = (await leerFilas('asignaciones', (opc) => supabase
         .from('asignaciones')
-        .select('rodeo_id, usuario_pagado_id, tipo_persona, pago_base_calculado, estado_designacion, nombre_importado, publicado, usuarios_pagados(nombre_completo)')
-        .in('rodeo_id', rodeoIds).eq('estado', 'activo')
-        .order('created_at', { ascending: true }); // orden estable (Jurado/Estado quedan alineados posicionalmente)
+        .select('id, rodeo_id, usuario_pagado_id, tipo_persona, pago_base_calculado, estado_designacion, nombre_importado, publicado, created_at, usuarios_pagados(nombre_completo)', opc)
+        .eq('estado', 'activo'), 'rodeo_id', rodeoIds))
+        .sort(porCreatedAt(true)); // orden estable (Jurado/Estado quedan alineados posicionalmente)
 
     // Se pre-llena UNA entrada por cada rodeo pedido (incluso sin ninguna
     // asignación) — así quien llama nunca necesita su propio fallback
@@ -460,11 +488,12 @@ async function cargarStatsAsignacionesPorRodeo(rodeoIds) {
 async function cargarIndicadoresAdjuntosPorRodeo(rodeoIds) {
     if (!rodeoIds || rodeoIds.length === 0) return {};
 
-    const [adjRes, linkRes, cdDigitalRes] = await Promise.all([
-        supabase.from('rodeo_adjuntos').select('rodeo_id, tipo_adjunto, cartilla_clasificacion').in('rodeo_id', rodeoIds),
-        supabase.from('rodeo_links').select('rodeo_id').in('rodeo_id', rodeoIds),
-        supabase.from('cartillas_delegado').select('rodeo_id, estado, delegado_asociacion_id').in('rodeo_id', rodeoIds)
+    const [adjData, linkData, cdDigitalData] = await Promise.all([
+        leerFilas('rodeo_adjuntos', (opc) => supabase.from('rodeo_adjuntos').select('rodeo_id, tipo_adjunto, cartilla_clasificacion', opc), 'rodeo_id', rodeoIds),
+        leerFilas('rodeo_links', (opc) => supabase.from('rodeo_links').select('rodeo_id', opc), 'rodeo_id', rodeoIds),
+        leerFilas('cartillas_delegado', (opc) => supabase.from('cartillas_delegado').select('rodeo_id, estado, delegado_asociacion_id', opc), 'rodeo_id', rodeoIds)
     ]);
+    const adjRes = { data: adjData }, linkRes = { data: linkData }, cdDigitalRes = { data: cdDigitalData };
 
     const result = {};
     rodeoIds.forEach(id => { result[id] = { cj: false, cd: false, vy: false, cd_estado: null, cd_digital: null }; });
@@ -575,9 +604,9 @@ async function cargarEstadoCartillaDelegadoAdjuntaPorRodeo(rodeoIds) {
 async function cargarNotasPorRodeo(rodeoIds) {
     if (!rodeoIds || rodeoIds.length === 0) return {};
 
-    const [{ data: notasSec }, { data: evals }] = await Promise.all([
-        supabase.from('rodeo_notas_secundarias').select('rodeo_id, nota_comision, nota_delegado').in('rodeo_id', rodeoIds),
-        supabase.from('evaluaciones').select('rodeo_id, nota_final').in('rodeo_id', rodeoIds).eq('anulada', false)
+    const [notasSec, evals] = await Promise.all([
+        leerFilas('rodeo_notas_secundarias', (opc) => supabase.from('rodeo_notas_secundarias').select('rodeo_id, nota_comision, nota_delegado', opc), 'rodeo_id', rodeoIds),
+        leerFilas('evaluaciones', (opc) => supabase.from('evaluaciones').select('rodeo_id, nota_final', opc).eq('anulada', false), 'rodeo_id', rodeoIds)
     ]);
 
     const result = {};
@@ -632,12 +661,11 @@ async function cargarNotasPorRodeo(rodeoIds) {
 async function cargarDelegadoRentadoVigentePorRodeo(rodeoIds = null) {
     if (Array.isArray(rodeoIds) && rodeoIds.length === 0) return {};
 
-    let sq = supabase.from('asignaciones')
-        .select('rodeo_id, usuario_pagado_id, estado_designacion, created_at')
-        .eq('tipo_persona', 'delegado_rentado').eq('estado', 'activo')
-        .order('created_at', { ascending: false });
-    if (rodeoIds) sq = sq.in('rodeo_id', rodeoIds);
-    const { data } = await sq;
+    // Mismo orden que antes (created_at DESC: el más reciente primero).
+    const data = (await leerFilas('asignaciones (delegado rentado vigente)', (opc) => supabase.from('asignaciones')
+        .select('id, rodeo_id, usuario_pagado_id, estado_designacion, created_at', opc)
+        .eq('tipo_persona', 'delegado_rentado').eq('estado', 'activo'), 'rodeo_id', rodeoIds))
+        .sort(porCreatedAt(false));
 
     const elegido = {};
     (data || []).forEach(a => {
@@ -711,11 +739,8 @@ function fusionarEstadoCartillaDelegado(estadoDigital, clasificacionAdjunto) {
 async function cargarEstadoCartillaDelegadoUnificadoPorRodeo(rodeoIds = null) {
     if (Array.isArray(rodeoIds) && rodeoIds.length === 0) return {};
 
-    let dq = supabase.from('cartillas_delegado').select('rodeo_id, estado, delegado_id, delegado_asociacion_id');
-    if (rodeoIds) dq = dq.in('rodeo_id', rodeoIds);
-
-    const [{ data: digitalRows }, delegadoVigenteMap] = await Promise.all([
-        dq,
+    const [digitalRows, delegadoVigenteMap] = await Promise.all([
+        leerFilas('cartillas_delegado', (opc) => supabase.from('cartillas_delegado').select('id, rodeo_id, estado, delegado_id, delegado_asociacion_id', opc), 'rodeo_id', rodeoIds),
         cargarDelegadoRentadoVigentePorRodeo(rodeoIds)
     ]);
 
@@ -728,8 +753,8 @@ async function cargarEstadoCartillaDelegadoUnificadoPorRodeo(rodeoIds = null) {
         const indic = await cargarIndicadoresAdjuntosPorRodeo(rodeoIds);
         Object.keys(indic).forEach(id => { adjClasifPorRodeo[id] = indic[id].cd_estado; });
     } else {
-        const { data: adjRows } = await supabase.from('rodeo_adjuntos')
-            .select('rodeo_id, cartilla_clasificacion').eq('tipo_adjunto', 'cartilla_delegado');
+        const adjRows = await leerFilas('rodeo_adjuntos', (opc) => supabase.from('rodeo_adjuntos')
+            .select('id, rodeo_id, cartilla_clasificacion', opc).eq('tipo_adjunto', 'cartilla_delegado'), 'rodeo_id', null);
         const PRIORIDAD = { vigente: 3, pendiente: 2, complementario: 1 };
         (adjRows || []).forEach(a => {
             const estado = a.cartilla_clasificacion === 'version_cartilla' ? 'vigente' : a.cartilla_clasificacion;
@@ -785,11 +810,10 @@ async function cargarEstadoCartillaDelegadoUnificadoPorRodeo(rodeoIds = null) {
 async function cargarEstadoCartillaJuradoUnificadoPorRodeo(rodeoIds = null) {
     if (Array.isArray(rodeoIds) && rodeoIds.length === 0) return {};
 
-    let aq = supabase.from('rodeo_adjuntos').select('rodeo_id').in('tipo_adjunto', ['cartilla_jurado', 'cartilla']);
-    let dq = supabase.from('cartillas_jurado').select('rodeo_id, estado').eq('es_actual', true);
-    if (rodeoIds) { aq = aq.in('rodeo_id', rodeoIds); dq = dq.in('rodeo_id', rodeoIds); }
-
-    const [{ data: adjData }, { data: digData }] = await Promise.all([aq, dq]);
+    const [adjData, digData] = await Promise.all([
+        leerFilas('rodeo_adjuntos', (opc) => supabase.from('rodeo_adjuntos').select('id, rodeo_id', opc).in('tipo_adjunto', ['cartilla_jurado', 'cartilla']), 'rodeo_id', rodeoIds),
+        leerFilas('cartillas_jurado', (opc) => supabase.from('cartillas_jurado').select('id, rodeo_id, estado', opc).eq('es_actual', true), 'rodeo_id', rodeoIds)
+    ]);
 
     const result = {};
     // En modo scoped (rodeoIds conocido) se pre-llena cada id pedido con el
@@ -820,9 +844,9 @@ async function cargarEstadoCartillaJuradoUnificadoPorRodeo(rodeoIds = null) {
 async function cargarNotaAreaDeportivaPorRodeo(rodeoIds) {
     if (!rodeoIds || rodeoIds.length === 0) return {};
 
-    const { data: asigs } = await supabase.from('asignaciones')
-        .select('id, rodeo_id, usuario_pagado_id, nombre_importado, usuarios_pagados(nombre_completo)')
-        .in('rodeo_id', rodeoIds).eq('tipo_persona', 'jurado').eq('estado', 'activo');
+    const asigs = await leerFilas('asignaciones (nota área deportiva)', (opc) => supabase.from('asignaciones')
+        .select('id, rodeo_id, usuario_pagado_id, nombre_importado, usuarios_pagados(nombre_completo)', opc)
+        .eq('tipo_persona', 'jurado').eq('estado', 'activo'), 'rodeo_id', rodeoIds);
 
     const result = {};
     rodeoIds.forEach(id => { result[id] = { actuales: [], historicas: [] }; });
@@ -832,8 +856,8 @@ async function cargarNotaAreaDeportivaPorRodeo(rodeoIds) {
     const asigIds = (asigs || []).map(a => a.id);
     if (asigIds.length === 0) return result;
 
-    const { data: notas } = await supabase.from('notas_rodeo')
-        .select('asignacion_id, nota, fuente').in('asignacion_id', asigIds);
+    const notas = await leerFilas('notas_rodeo', (opc) => supabase.from('notas_rodeo')
+        .select('asignacion_id, nota, fuente', opc), 'asignacion_id', asigIds);
 
     (notas || []).forEach(n => {
         const asig = asigPorId[n.asignacion_id];
@@ -869,9 +893,10 @@ async function cargarNotaAreaDeportivaPorRodeo(rodeoIds) {
 // archivo.
 // @returns Map rodeo_id -> { pendientes: string[], tiene_pendientes: boolean }
 async function calcularPendientesPorRodeo(rodeoIds = null) {
-    let rq = supabase.from('rodeos').select('id, fecha').eq('estado', 'activo');
-    if (rodeoIds) rq = rq.in('id', rodeoIds);
-    const { data: rodeosData } = await rq;
+    // Antes: `.in('id', TODOS)` con el error ignorado → [] → "sin pendientes"
+    // para todos los rodeos (panel en 0). Ahora por lotes/paginado y con el
+    // error propagado.
+    const rodeosData = await leerFilas('rodeos', (opc) => supabase.from('rodeos').select('id, fecha', opc).eq('estado', 'activo'), 'id', rodeoIds);
     const ids = (rodeosData || []).map(r => r.id);
     if (ids.length === 0) return {};
 

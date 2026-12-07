@@ -45,7 +45,13 @@ function crearChain(tabla) {
     });
     chain.then = (resolve, reject) => {
         const resp = respuestas[tabla] || { data: [], error: null, count: 0 };
-        return Promise.resolve(resp).then(resolve, reject);
+        // Hotfix 2026-12-07: las fuentes globales ahora se paginan por `id`
+        // (columna que en la base real siempre existe). Si un fixture no la
+        // trae, se agrega una sintética estable — no altera ningún dato real.
+        const conId = Array.isArray(resp.data)
+            ? { ...resp, data: resp.data.map((f, i) => (f && f.id === undefined ? { ...f, id: `${tabla}-fixture-${i}` } : f)) }
+            : resp;
+        return Promise.resolve(conId).then(resolve, reject);
     };
     return chain;
 }

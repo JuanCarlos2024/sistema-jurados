@@ -1,5 +1,14 @@
 const express = require('express');
 const router = express.Router();
+
+// Hotfix 2026-12-07 — las fuentes del listado y de los pendientes ahora
+// PROPAGAN sus errores (antes se ignoraban y el panel quedaba en 0). En
+// Express 4 una excepción en una ruta async deja la petición colgada: este
+// envoltorio responde 500 con el motivo.
+const capturar = (contexto, fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(e => {
+    console.error('[rodeos]', contexto, e.message);
+    if (!res.headersSent) res.status(500).json({ error: contexto + ': ' + e.message });
+});
 const supabase = require('../../config/supabase');
 const auditoria = require('../../services/auditoria');
 const { obtenerTarifas, calcularPagoBase } = require('../../services/calculo');
@@ -45,7 +54,7 @@ function esAdminPleno(req) {
 // GET /api/admin/rodeos — filtros avanzados. Filtrado real vive en
 // services/rodeosListado.js (fuente única, reutilizada también por la
 // exportación a Excel — ver bug "Exportar no respeta los filtros").
-router.get('/', soloNoAnalista, soloNoComisionTecnica, async (req, res) => {
+router.get('/', soloNoAnalista, soloNoComisionTecnica, capturar('No se pudo cargar el listado de Rodeos', async (req, res) => {
     const { page = 1, limit = 50 } = req.query;
     const offset = (parseInt(page) - 1) * parseInt(limit);
     const SELECT_RODEOS = `
@@ -162,7 +171,7 @@ router.get('/', soloNoAnalista, soloNoComisionTecnica, async (req, res) => {
     }
 
     res.json({ data: rodeos, total: count, page: parseInt(page), limit: parseInt(limit) });
-});
+}));
 
 // GET /api/admin/rodeos/contadores-pendientes — Prioridad 2 (Panel de
 // Gestión Deportiva): contadores de pendientes SOBRE TODOS los rodeos que
@@ -189,7 +198,14 @@ router.get('/contadores-pendientes', soloNoAnalista, soloNoComisionTecnica, asyn
     }
     if (ids.length === 0) return res.json(vacio);
 
-    const pend = await calcularPendientesPorRodeo(ids);
+    // Hotfix 2026-12-07: un error ya NO se muestra como '0 pendientes'.
+    let pend;
+    try {
+        pend = await calcularPendientesPorRodeo(ids);
+    } catch (error) {
+        console.error('[rodeos] contadores-pendientes', error.message);
+        return res.status(500).json({ error: 'No se pudieron calcular los pendientes: ' + error.message, code: 'PENDIENTES_NO_DISPONIBLES' });
+    }
     const valores = Object.values(pend);
     const contar = (clave) => valores.filter(p => p.pendientes.includes(clave)).length;
     const contarAlguna = (...claves) => valores.filter(p => claves.some(c => p.pendientes.includes(c))).length;

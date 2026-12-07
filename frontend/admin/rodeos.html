@@ -645,9 +645,10 @@ async function cargar(pagina = 1) {
     try {
         const data = await api.get('/admin/rodeos?' + p);
         let indicadores = {};
+        let errorIndicadores = null;
         if (data.data && data.data.length > 0) {
             const ids = data.data.map(r => r.id).join(',');
-            try { indicadores = await api.get('/admin/adjuntos/resumen?rodeo_ids=' + ids); } catch(e) { /* ignorar */ }
+            try { indicadores = await api.get('/admin/adjuntos/resumen?rodeo_ids=' + ids); } catch(e) { errorIndicadores = e; }
         }
         // "Priorizar pendientes" (Prioridad 5, cierre) — ya viene resuelto y
         // ordenado por el backend sobre TODOS los rodeos que coinciden con
@@ -656,6 +657,14 @@ async function cargar(pagina = 1) {
         // nuevo acá para no desarmar ese orden global con un criterio local.
         const rodeos = data.data || [];
         renderTabla(rodeos, data.total, indicadores);
+        // Hotfix 2026-12-07: si los indicadores CJ/CD/VY no se pudieron
+        // cargar, se avisa explícitamente (antes se ignoraba y todos los
+        // rodeos aparecían "sin cartilla/sin video").
+        if (errorIndicadores) {
+            wrap.insertAdjacentHTML('afterbegin', `<div class="alerta alerta-error" style="display:flex; align-items:center; gap:12px; flex-wrap:wrap;">
+                <span>No se pudieron cargar los indicadores de cartillas y video: ${sanitizar(errorIndicadores.message || 'error desconocido')}. Los íconos de esta página no reflejan el estado real.</span>
+                <button type="button" class="btn btn-secundario btn-pequeño" onclick="cargar()">Reintentar</button></div>`);
+        }
         renderPag(data.total);
     } catch(err) {
         wrap.innerHTML = `<div class="alerta alerta-error">${err.message || 'Error al cargar rodeos'}</div>`;
@@ -686,9 +695,18 @@ async function cargarContadoresPendientes(filtros) {
                 <div style="font-size:11px; color:var(--gris);">${t.label}</div>
             </div>`).join('');
     } catch (e) {
-        cont.innerHTML = ''; // no bloquea la pantalla si el contador falla
+        // Hotfix 2026-12-07: un error NUNCA se muestra como "0 pendientes" ni
+        // se oculta en silencio — se informa y se permite reintentar (sin
+        // bloquear el resto de la pantalla).
+        _ultimosFiltrosContadores = filtros;
+        cont.innerHTML = `
+            <div class="alerta alerta-error" style="margin:0; display:flex; align-items:center; gap:12px; flex-wrap:wrap;">
+                <span>No se pudieron calcular los pendientes: ${sanitizar(e?.message || 'error desconocido')}. Los contadores no están disponibles (no significa que no haya pendientes).</span>
+                <button type="button" class="btn btn-secundario btn-pequeño" onclick="cargarContadoresPendientes(_ultimosFiltrosContadores)">Reintentar</button>
+            </div>`;
     }
 }
+let _ultimosFiltrosContadores = {};
 
 // Aplica el filtro equivalente al contador clickeado (Prioridad 2) — nunca
 // una condición nueva: los mismos parámetros que ya entiende
