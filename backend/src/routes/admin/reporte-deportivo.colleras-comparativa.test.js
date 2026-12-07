@@ -172,11 +172,23 @@ describe('FASE 2.6 — bloque comparativo numérico', () => {
         expect(buscarFilaConValor(ws, 1, 'CABALLO 1')).toBe(-1);
     });
 
-    test('la tabla "historico_colleras_medicion" inexistente (error de BD) no rompe el reporte (leerOpcional)', async () => {
-        respuestas.historico_colleras_medicion = { data: null, error: { message: 'relation "historico_colleras_medicion" does not exist' } };
+    // Integridad de información (Release 2, 2026-12-02): un ERROR al leer la
+    // serie histórica ya no se presenta como "Sin dato histórico comparable"
+    // (reservado para la ausencia REAL de mediciones). La tabla existe en
+    // producción; si la consulta falla, el Reporte Fin de Semana no se genera
+    // y se informa el motivo — nunca un archivo aparentemente completo.
+    test('error de BD al leer "historico_colleras_medicion" → no se genera el archivo (500 con el motivo)', async () => {
+        respuestas.historico_colleras_medicion = { data: null, error: { message: 'TypeError: fetch failed' } };
+        const res = await llamar('/export-fin-semana', {});
+        expect(res.statusCode).toBe(500);
+        expect(res.getBuffer().length).toBe(0);
+        expect(res.jsonBody.error).toMatch(/^No se pudo generar el Reporte Fin de Semana: historico_colleras_medicion: TypeError: fetch failed\. No se generó ningún archivo/);
+    });
+    test('sin mediciones históricas REALES (tabla vacía) → el reporte se genera con "Sin dato histórico comparable"', async () => {
+        respuestas.historico_colleras_medicion = { data: [], error: null };
         const { res, ws } = await cargar('/export-fin-semana', 'Colleras completas');
         expect(res.statusCode).toBe(200);
-        expect(textoCompletoHoja(ws)).toMatch(/COMPARATIVA COLLERAS COMPLETAS AL/);
+        expect(textoCompletoHoja(ws)).toMatch(/Sin dato histórico comparable/);
     });
 
     test('el archivo generado no queda corrupto: se reabre sin lanzar y conserva la Hoja 1', async () => {

@@ -11,7 +11,7 @@
 //                               por fecha equivalente, la misma que arma el gráfico
 //                               Chart.js de la pantalla de Informe de Gestión)
 //   · informe.js             → comparar() (diferencia + variación %, idéntico criterio)
-//   · cargaDatos.js          → leerPaginado / leerOpcional / resolverTemporada
+//   · cargaDatos.js          → leerPaginado / resolverTemporada
 //
 // Fuentes de datos (auditoría, ver informe final):
 //   · Total ACTUAL: el mismo objeto `colleras` (resumen.totalCompletas) que ya obtiene
@@ -27,7 +27,7 @@
 const supabase = require('../../config/supabase');
 const CONFIG = require('./config');
 const F = require('./fechasEquivalentes');
-const { leerPaginado, leerOpcional, resolverTemporada } = require('./cargaDatos');
+const { leerPaginado, resolverTemporada } = require('./cargaDatos');
 const { serieCollerasAcumuladas } = require('./series');
 const { comparar } = require('./informe');
 
@@ -88,32 +88,36 @@ function construirComparativaColleras({ colleras, ahora = new Date(), T, histori
     };
 }
 
-// Loader delgado: SOLO 2 SELECT adicionales (el resto de los datos ya los tiene la request). Tolerante a que
-// historico_colleras_medicion aún no exista o esté vacía (leerOpcional) — nunca hace fallar el reporte.
+// Loader delgado: SOLO 2 SELECT adicionales (el resto de los datos ya los tiene la request).
+// Integridad de información (Release 2, 2026-12-02): un ERROR técnico de cualquier consulta se
+// propaga (el Reporte Fin de Semana no se genera) — antes se mostraba igual que la ausencia real
+// de datos ("Sin dato histórico comparable"/"sin temporada"). La ausencia REAL (temporada no
+// registrada, tablas sin mediciones) sigue produciendo exactamente el mismo resultado que antes.
+// Las dos tablas existen en producción desde su migración (verificado 2026-12-02).
+async function conPrefijo(prefijo, fn) {
+    try { return await fn(); } catch (e) { throw new Error(`${prefijo}: ${e.message}`); }
+}
 async function cargarComparativaColleras({ db = supabase, colleras, ahora = new Date() } = {}) {
     const hoy = F.hoyChile(ahora);
-    let T = null;
-    try {
-        // resolverTemporada() devuelve fecha_inicio/fecha_fin (columnas reales); las funciones de serie
-        // (series.js) esperan inicio/fin — mismo remapeo que hace cargarDataset() en cargaDatos.js.
-        const raw = await resolverTemporada(db, hoy);
-        T = raw ? { id: raw.id, nombre: raw.nombre, inicio: raw.fecha_inicio, fin: raw.fecha_fin } : null;
-    } catch (e) { T = null; }
+    // resolverTemporada() devuelve fecha_inicio/fecha_fin (columnas reales); las funciones de serie
+    // (series.js) esperan inicio/fin — mismo remapeo que hace cargarDataset() en cargaDatos.js.
+    const raw = await conPrefijo('temporadas', () => resolverTemporada(db, hoy));
+    const T = raw ? { id: raw.id, nombre: raw.nombre, inicio: raw.fecha_inicio, fin: raw.fecha_fin } : null;
     if (!T) return construirComparativaColleras({ colleras, ahora, T: null });
 
     const temporadaAnteriorNombre = F.temporadaAnterior(T.nombre, 1);
     const [hist, snap] = await Promise.all([
         temporadaAnteriorNombre
-            ? leerOpcional(() => leerPaginado((d, h) => db.from('historico_colleras_medicion')
+            ? conPrefijo('historico_colleras_medicion', () => leerPaginado((d, h) => db.from('historico_colleras_medicion')
                 .select('temporada, fecha_medicion, total_colleras, fecha_confirmada')
                 .eq('temporada', temporadaAnteriorNombre).range(d, h)))
-            : Promise.resolve({ datos: [], motivo: null }),
-        leerOpcional(() => leerPaginado((d, h) => db.from('colleras_completas_snapshots')
+            : Promise.resolve([]),
+        conPrefijo('colleras_completas_snapshots', () => leerPaginado((d, h) => db.from('colleras_completas_snapshots')
             .select('fecha_snapshot, total_colleras')
             .eq('estado_fuente', 'OK').gte('fecha_snapshot', T.inicio).order('fecha_snapshot', { ascending: true }).range(d, h)))
     ]);
 
-    return construirComparativaColleras({ colleras, ahora, T, historicoColleras: hist.datos || [], snapshotsColleras: snap.datos || [] });
+    return construirComparativaColleras({ colleras, ahora, T, historicoColleras: hist || [], snapshotsColleras: snap || [] });
 }
 
 module.exports = { construirComparativaColleras, cargarComparativaColleras };

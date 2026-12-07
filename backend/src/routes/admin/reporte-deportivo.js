@@ -4,6 +4,171 @@ const supabase = require('../../config/supabase');
 const ExcelJS = require('exceljs');
 const { obtenerCollerasCompletas } = require('../../services/colleras-completas');
 const { cargarComparativaColleras } = require('../../services/informeGestion/collerasComparativa');
+const { seleccionarPorLotes, seleccionarPaginado } = require('../../services/consultaPorLotes');
+
+// ── Integridad de la información (incidente 2026-12-02, Release 2) ─────────
+// Antes, salvo la consulta de rodeos, TODAS las consultas de obtenerDatos()
+// y de las exportaciones ignoraban su `error`: con períodos amplios el
+// `.in()` superaba el límite de cabeceras de Node (o el de URL de la API,
+// HTTP 400) y el Excel se generaba igual, con jurados, notas, monitoreo,
+// cartillas y casos VACÍOS como si no existieran. Ahora:
+//   · `.in()` por lotes de 150 IDs y paginación completa (consultaPorLotes.js);
+//   · cualquier error de consulta se propaga y la ruta NO genera el archivo
+//     (responde 500 con el motivo) — datos ausentes en la base siguen
+//     mostrándose como antes ("—", vacío, 0), datos NO recuperados nunca.
+// Mantiene el prefijo funcional de cada consulta en el mensaje de error.
+async function conPrefijo(prefijo, promesa) {
+    try { return await promesa; } catch (e) { throw new Error(prefijo + ': ' + e.message); }
+}
+function verificar(prefijo, { data, error }) {
+    if (error) throw new Error(prefijo + ': ' + (error.message || String(error)));
+    return data;
+}
+// Orden estable de los rodeos: fecha descendente (criterio existente) y, a
+// igual fecha, por id — antes el desempate dependía del orden físico de la
+// tabla y podía cambiar entre una descarga y otra.
+function ordenarRodeos(a, b) {
+    return (b.fecha || '').localeCompare(a.fecha || '') || String(b.id).localeCompare(String(a.id));
+}
+
+// ── Cartillas de varios jurados (Release 2 — regla aprobada 2026-12-07) ───
+// Un rodeo puede tener más de un jurado con designación vigente y, por lo
+// tanto, más de una cartilla oficial. Antes se mostraba la "primera" cartilla
+// leída (orden físico; luego, orden por UUID): una selección arbitraria que
+// podía ocultar, por ejemplo, que un jurado informó faltas.
+// Cartillas OFICIALES de un rodeo = versión vigente (es_actual), enviada (no
+// borrador ni reabierta) y de un jurado con designación vigente en el rodeo
+// (asignación activa, no rechazada — el mismo criterio de la columna
+// "Jurado(s)"); los jurados reemplazados que no ejercieron quedan fuera. Se
+// presentan en orden estable por nombre del jurado (id de usuario solo como
+// desempate), nunca por UUID de la cartilla, fecha de envío ni orden de lectura.
+// Campos de un solo valor: si todas las cartillas informan lo mismo se muestra
+// una vez; si difieren, "Valor (Jurado 1) / Valor (Jurado 2)". Una respuesta
+// ausente se rotula "Sin respuesta" (nunca se interpreta como "No").
+const SIN_RESPUESTA_CARTILLA = 'Sin respuesta';
+const CAMPOS_CARTILLA_REPORTE = ['hora_inicio', 'serie_campeones_2_vueltas', 'caseta_adecuada', 'hubo_faltas', 'descripcion_faltas',
+    'hubo_ganado_fuera_peso', 'clasificacion_peso', 'filas_ganado', 'hubo_movimiento_rienda', 'registros_rienda', 'observaciones_finales'];
+const cartillaSiNo = (v) => v === 'si' ? 'Sí' : v === 'no' ? 'No' : null;
+const cartillaCumple = (v) => v === 'si' ? 'Cumple' : v === 'no' ? 'No cumple' : null;
+const cartillaTexto = (v) => (typeof v === 'string' && v.trim() !== '') ? v.trim() : null;
+
+function compararCartillasOficiales(a, b) {
+    return a.jurado.localeCompare(b.jurado, 'es', { sensitivity: 'base' }) || a.jurado.localeCompare(b.jurado)
+        || String(a.usuario_pagado_id).localeCompare(String(b.usuario_pagado_id))
+        // Solo determinismo de presentación si un mismo jurado tuviera dos
+        // cartillas vigentes (hoy no ocurre): no decide qué cartilla se muestra.
+        || String(a.id).localeCompare(String(b.id));
+}
+function componerRespuestaCartillas(oficiales, campo, mapear) {
+    if (oficiales.length === 0) return null;
+    const valores = oficiales.map(o => mapear(o.datos[campo]));
+    if (valores.every(v => v === valores[0])) return valores[0];
+    return oficiales.map((o, i) => `${valores[i] ?? SIN_RESPUESTA_CARTILLA} (${o.jurado})`).join(' / ');
+}
+function algunaCartillaResponde(oficiales, campo, valor) {
+    return oficiales.some(o => o.datos[campo] === valor);
+}
+// Textos libres (descripción de faltas, observaciones): se conservan TODOS;
+// con más de una cartilla oficial, cada texto lleva el nombre de su jurado.
+function textosCartillas(oficiales, campo, filtro = () => true) {
+    const textos = oficiales.filter(filtro)
+        .map(o => ({ jurado: o.jurado, texto: cartillaTexto(o.datos[campo]) }))
+        .filter(x => x.texto);
+    if (textos.length === 0) return null;
+    return oficiales.length > 1 ? textos.map(x => `${x.jurado}: ${x.texto}`).join(' | ') : textos[0].texto;
+}
+// Detalle de ganado / rienda (Excel Detallado y Detalle de Fin de Semana): un
+// bloque por cada cartilla oficial que respondió "Sí"; con varias cartillas,
+// cada bloque se encabeza con el nombre del jurado.
+function bloquesCartillas(f, campoSi, construir) {
+    const oficiales = f.cartillas_oficiales || [];
+    const conSi = oficiales.filter(o => o.datos[campoSi] === 'si');
+    if (conSi.length === 0) return '—';
+    return conSi.map(o => {
+        const txt = construir(o.datos).join('\n') || 'Sí (sin registros)';
+        return oficiales.length > 1 ? `${o.jurado}:\n${txt}` : txt;
+    }).join('\n');
+}
+function fmtGanadoCartillas(f) {
+    return bloquesCartillas(f, 'hubo_ganado_fuera_peso', (d) => {
+        const partes = [];
+        if (d.clasificacion_peso) partes.push(`Clasificación: ${d.clasificacion_peso}`);
+        for (const fg of (Array.isArray(d.filas_ganado) ? d.filas_ganado : [])) {
+            const linea = [
+                fg.serie ? `Serie: ${fg.serie}` : '',
+                fg.cantidad ? `Cant: ${fg.cantidad}` : '',
+                fg.porcentaje ? `%: ${fg.porcentaje}` : '',
+                fg.observacion ? `Obs: ${fg.observacion}` : ''
+            ].filter(Boolean).join(' — ');
+            if (linea) partes.push(linea);
+        }
+        return partes;
+    });
+}
+function fmtRiendaCartillas(f) {
+    return bloquesCartillas(f, 'hubo_movimiento_rienda', (d) => (Array.isArray(d.registros_rienda) ? d.registros_rienda : []).map(rr => [
+        rr.nombre_socio ? `${rr.nombre_socio}${rr.rut_socio ? ' (' + rr.rut_socio + ')' : ''}` : '',
+        rr.nro_socio ? `N° socio: ${rr.nro_socio}` : '',
+        rr.nombre_equino ? `Equino: ${rr.nombre_equino}${rr.nro_inscripcion ? ' (N° ' + rr.nro_inscripcion + ')' : ''}` : '',
+        rr.categoria ? `Categoría: ${rr.categoria}` : '',
+        rr.sistema ? `Sistema: ${rr.sistema}` : '',
+        rr.puntaje ? `Puntaje: ${rr.puntaje}` : ''
+    ].filter(Boolean).join(' — ')).filter(Boolean));
+}
+// Ciclos, casos NO anulados y comentario del jefe para las hojas "Detalle"
+// (/export-detalle y /export-fin-semana). Mismas consultas y columnas que
+// antes, ahora por lotes y con errores propagados. El orden original lo
+// daba el SQL (`order ciclo_id, numero_caso`); al leer por lotes se
+// reproduce en memoria con el mismo criterio (uuid en minúsculas compara
+// igual que en Postgres; NULLs al final, como ORDER BY ... ASC), y con id
+// como desempate estable.
+async function cargarCasosDetalle(evalIds) {
+    const cicloMap = {};
+    const casosByEval = {};
+    const comentJefeByEval = {};
+    if (!evalIds.length) return { cicloMap, casosByEval, comentJefeByEval };
+
+    const ciclos = await conPrefijo('evaluacion_ciclos', seleccionarPorLotes({
+        construirConsulta: (opc) => supabase.from('evaluacion_ciclos').select('id, evaluacion_id, numero_ciclo', opc),
+        columna: 'evaluacion_id', ids: evalIds, ordenarPor: 'id'
+    }));
+    for (const c of ciclos) cicloMap[c.id] = c;
+
+    const cicloIds = Object.keys(cicloMap);
+    const casos = await conPrefijo('evaluacion_casos', seleccionarPorLotes({
+        construirConsulta: (opc) => supabase.from('evaluacion_casos')
+            .select(`
+                id, ciclo_id, evaluacion_id, numero_caso,
+                tipo_caso, descripcion, video_url,
+                descuento_puntos, resolucion_final,
+                comentario_analista, decision_analista,
+                comentario_comision, decision_comision,
+                anulado
+            `, opc)
+            .eq('anulado', false),
+        columna: 'ciclo_id', ids: cicloIds, ordenarPor: 'id'
+    }));
+    const cmp = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
+    casos.sort((a, b) => cmp(String(a.ciclo_id), String(b.ciclo_id))
+        || ((a.numero_caso === null) - (b.numero_caso === null))
+        || ((a.numero_caso ?? 0) - (b.numero_caso ?? 0))
+        || cmp(String(a.id), String(b.id)));
+    for (const c of casos) {
+        if (!casosByEval[c.evaluacion_id]) casosByEval[c.evaluacion_id] = [];
+        casosByEval[c.evaluacion_id].push(c);
+    }
+
+    const evJefe = await conPrefijo('evaluaciones (comentario jefe)', seleccionarPorLotes({
+        construirConsulta: (opc) => supabase.from('evaluaciones').select('id, comentario_jefe', opc),
+        columna: 'id', ids: evalIds, ordenarPor: 'id'
+    }));
+    for (const e of evJefe) comentJefeByEval[e.id] = e.comentario_jefe || '';
+    return { cicloMap, casosByEval, comentJefeByEval };
+}
+
+function mensajeExport(nombre, e) {
+    return `No se pudo generar ${nombre}: ${e.message}. No se generó ningún archivo; intente nuevamente.`;
+}
 
 const HEADER_STYLE = {
     font: { bold: true, color: { argb: 'FFFFFFFF' } },
@@ -33,64 +198,131 @@ async function obtenerDatos(q, paginar = true) {
     // Pre-filtro por persona
     let rodeoIdsFiltro = null;
     if (jurado_id) {
-        const { data } = await supabase.from('asignaciones').select('rodeo_id')
-            .eq('usuario_pagado_id', jurado_id).eq('tipo_persona', 'jurado').eq('estado', 'activo');
-        rodeoIdsFiltro = (data || []).map(r => r.rodeo_id);
+        const data = await conPrefijo('asignaciones (filtro jurado)', seleccionarPaginado({
+            construirConsulta: (opc) => supabase.from('asignaciones').select('id, rodeo_id', opc)
+                .eq('usuario_pagado_id', jurado_id).eq('tipo_persona', 'jurado').eq('estado', 'activo'),
+            ordenarPor: 'id'
+        }));
+        rodeoIdsFiltro = [...new Set(data.map(r => r.rodeo_id))];
         if (rodeoIdsFiltro.length === 0) return { data: [], total: 0 };
     }
     if (delegado_id) {
-        const { data } = await supabase.from('asignaciones').select('rodeo_id')
-            .eq('usuario_pagado_id', delegado_id).eq('tipo_persona', 'delegado_rentado').eq('estado', 'activo');
-        const ids = (data || []).map(r => r.rodeo_id);
+        const data = await conPrefijo('asignaciones (filtro delegado)', seleccionarPaginado({
+            construirConsulta: (opc) => supabase.from('asignaciones').select('id, rodeo_id', opc)
+                .eq('usuario_pagado_id', delegado_id).eq('tipo_persona', 'delegado_rentado').eq('estado', 'activo'),
+            ordenarPor: 'id'
+        }));
+        const ids = [...new Set(data.map(r => r.rodeo_id))];
         rodeoIdsFiltro = rodeoIdsFiltro ? rodeoIdsFiltro.filter(id => ids.includes(id)) : ids;
         if (rodeoIdsFiltro.length === 0) return { data: [], total: 0 };
     }
 
-    // Rodeos
-    let rq = supabase.from('rodeos')
-        .select('id, club, asociacion, fecha, tipo_rodeo_nombre, categoria_rodeo_nombre, observacion', { count: 'exact' })
-        .eq('estado', 'activo')
-        .order('fecha', { ascending: false });
+    // Rodeos — mismos filtros que antes.
+    const filtrarRodeos = (q) => {
+        q = q.eq('estado', 'activo');
+        if (fecha_desde)     q = q.gte('fecha', fecha_desde);
+        if (fecha_hasta)     q = q.lte('fecha', fecha_hasta);
+        if (club)            q = q.ilike('club', `%${club}%`);
+        if (asociacion)      q = q.ilike('asociacion', `%${asociacion}%`);
+        if (tipo_rodeo_id)   q = q.eq('tipo_rodeo_id', tipo_rodeo_id);
+        if (buscar)          q = q.or(`club.ilike.%${buscar}%,asociacion.ilike.%${buscar}%`);
+        return q;
+    };
+    const COLS_RODEO = 'id, club, asociacion, fecha, tipo_rodeo_nombre, categoria_rodeo_nombre, observacion';
 
-    if (fecha_desde)     rq = rq.gte('fecha', fecha_desde);
-    if (fecha_hasta)     rq = rq.lte('fecha', fecha_hasta);
-    if (club)            rq = rq.ilike('club', `%${club}%`);
-    if (asociacion)      rq = rq.ilike('asociacion', `%${asociacion}%`);
-    if (tipo_rodeo_id)   rq = rq.eq('tipo_rodeo_id', tipo_rodeo_id);
-    if (buscar)          rq = rq.or(`club.ilike.%${buscar}%,asociacion.ilike.%${buscar}%`);
-    if (rodeoIdsFiltro)  rq = rq.in('id', rodeoIdsFiltro);
-
+    let rodeos, count;
     if (paginar) {
+        // Pantalla: una página. Desempate por id para que la paginación no
+        // repita ni salte rodeos de la misma fecha entre páginas.
+        let rq = filtrarRodeos(supabase.from('rodeos').select(COLS_RODEO, { count: 'exact' }))
+            .order('fecha', { ascending: false })
+            .order('id', { ascending: false });
+        if (rodeoIdsFiltro) rq = rq.in('id', rodeoIdsFiltro);
         const offset = (parseInt(page) - 1) * parseInt(limit);
-        rq = rq.range(offset, offset + parseInt(limit) - 1);
+        const r = await rq.range(offset, offset + parseInt(limit) - 1);
+        if (r.error) throw new Error(r.error.message);
+        rodeos = r.data || [];
+        count = r.count;
     } else {
-        rq = rq.limit(5000);
+        // Exportaciones: TODOS los rodeos del filtro (antes `.limit(5000)`,
+        // que la API corta en 1000 sin avisar), por lotes si hay filtro de
+        // persona y paginados siempre.
+        rodeos = rodeoIdsFiltro
+            ? await conPrefijo('rodeos', seleccionarPorLotes({
+                construirConsulta: (opc) => filtrarRodeos(supabase.from('rodeos').select(COLS_RODEO, opc)),
+                columna: 'id', ids: rodeoIdsFiltro, ordenarPor: 'id'
+            }))
+            : await conPrefijo('rodeos', seleccionarPaginado({
+                construirConsulta: (opc) => filtrarRodeos(supabase.from('rodeos').select(COLS_RODEO, opc)),
+                ordenarPor: 'id'
+            }));
+        rodeos.sort(ordenarRodeos);
+        count = rodeos.length;
     }
-
-    const { data: rodeos, error: rErr, count } = await rq;
-    if (rErr) throw new Error(rErr.message);
     if (!rodeos || rodeos.length === 0) return { data: [], total: count || 0 };
 
     const rodeoIds = rodeos.map(r => r.id);
 
-    // Evaluaciones
-    let eq = supabase.from('evaluaciones')
-        .select(`
-            id, rodeo_id, estado, nota_final, updated_at,
-            puntaje_analista_1er, puntaje_analista_2do, puntaje_analista_3er,
-            observacion_general, modo_flujo,
-            resultados_alterados, comentario_resultados_alterados,
-            casos_whatsapp
-        `)
-        .in('rodeo_id', rodeoIds)
-        .eq('anulada', false)
-        .eq('es_historica_importacion', false);          // los registros históricos (solo Casos por WhatsApp) no son análisis deportivos
-
-    if (estado_evaluacion)            eq = eq.eq('estado', estado_evaluacion);
-    if (resultados_alterados === 'si') eq = eq.eq('resultados_alterados', true);
-    if (resultados_alterados === 'no') eq = eq.eq('resultados_alterados', false);
-
-    const { data: evaluaciones } = await eq;
+    // Cinco consultas independientes entre sí → en paralelo (5 a la vez como
+    // máximo; cada una recorre sus lotes en secuencia). Promise.all propaga
+    // el primer error y no deja rechazos sin manejar. Mismas consultas,
+    // filtros y columnas que antes.
+    const [evaluaciones, datosMonitorList, notasSecList, asigs, cartillas] = await Promise.all([
+        // Evaluaciones (evaluaciones.rodeo_id es UNIQUE: el orden no cambia el mapa).
+        conPrefijo('evaluaciones', seleccionarPorLotes({
+            construirConsulta: (opc) => {
+                let q = supabase.from('evaluaciones')
+                    .select(`
+                        id, rodeo_id, estado, nota_final, updated_at,
+                        puntaje_analista_1er, puntaje_analista_2do, puntaje_analista_3er,
+                        observacion_general, modo_flujo,
+                        resultados_alterados, comentario_resultados_alterados,
+                        casos_whatsapp
+                    `, opc)
+                    .eq('anulada', false)
+                    .eq('es_historica_importacion', false);          // los registros históricos (solo Casos por WhatsApp) no son análisis deportivos
+                if (estado_evaluacion)            q = q.eq('estado', estado_evaluacion);
+                if (resultados_alterados === 'si') q = q.eq('resultados_alterados', true);
+                if (resultados_alterados === 'no') q = q.eq('resultados_alterados', false);
+                return q;
+            },
+            columna: 'rodeo_id', ids: rodeoIds, ordenarPor: 'id'
+        })),
+        // Datos del monitor (1 fila por rodeo).
+        conPrefijo('datos_monitor_rodeo', seleccionarPorLotes({
+            construirConsulta: (opc) => supabase.from('datos_monitor_rodeo')
+                .select('rodeo_id, puntaje_oficial_1er, puntaje_oficial_2do, puntaje_oficial_3er, comentario_monitor', opc),
+            columna: 'rodeo_id', ids: rodeoIds, ordenarPor: 'id'
+        })),
+        // Notas secundarias por rodeo (Nota Delegado / Nota Comisión) — misma tabla/columnas
+        // que ya usa el resto del sistema (rodeosListado.js: cargarNotasPorRodeo(),
+        // matrizParticipacion.js), 1 fila por rodeo (rodeo_id UNIQUE, migración 028). Se usa
+        // en /export (columnas "Nota Delegado"/"Nota Comisión"); el resto de los endpoints de
+        // este archivo simplemente no leen estas claves nuevas de `filas`.
+        conPrefijo('rodeo_notas_secundarias', seleccionarPorLotes({
+            construirConsulta: (opc) => supabase.from('rodeo_notas_secundarias')
+                .select('rodeo_id, nota_delegado, nota_comision', opc),
+            columna: 'rodeo_id', ids: rodeoIds, ordenarPor: 'id'
+        })),
+        // Asignaciones (orden por id: el orden de los nombres dentro de
+        // "Jurado(s)"/"Delegado Rentado" queda estable entre descargas).
+        conPrefijo('asignaciones', seleccionarPorLotes({
+            construirConsulta: (opc) => supabase.from('asignaciones')
+                .select('id, rodeo_id, tipo_persona, estado_designacion, nombre_importado, usuarios_pagados(id, nombre_completo)', opc)
+                .eq('estado', 'activo')
+                .neq('estado_designacion', 'rechazado'),
+            columna: 'rodeo_id', ids: rodeoIds, ordenarPor: 'id'
+        })),
+        // Cartillas vigentes (es_actual). El orden por id solo sirve a la
+        // paginación: NUNCA decide qué cartilla se muestra (ver "Cartillas de
+        // varios jurados" arriba).
+        conPrefijo('cartillas_jurado', seleccionarPorLotes({
+            construirConsulta: (opc) => supabase.from('cartillas_jurado')
+                .select('id, rodeo_id, usuario_pagado_id, estado, datos, enviada_en, storage_path_pdf', opc)
+                .eq('es_actual', true),
+            columna: 'rodeo_id', ids: rodeoIds, ordenarPor: 'id'
+        }))
+    ]);
 
     // Filtro modo_flujo en JS (null se trata como apelacion_jurado)
     let evsFiltradas = evaluaciones || [];
@@ -104,41 +336,27 @@ async function obtenerDatos(q, paginar = true) {
     for (const ev of evsFiltradas) evalPorRodeo[ev.rodeo_id] = ev;
     const evalIds = evsFiltradas.map(e => e.id);
 
-    // Datos del monitor
-    const { data: datosMonitorList } = await supabase
-        .from('datos_monitor_rodeo')
-        .select('rodeo_id, puntaje_oficial_1er, puntaje_oficial_2do, puntaje_oficial_3er, comentario_monitor')
-        .in('rodeo_id', rodeoIds);
     const monitorPorRodeo = {};
     for (const dm of (datosMonitorList || [])) monitorPorRodeo[dm.rodeo_id] = dm;
 
-    // Notas secundarias por rodeo (Nota Delegado / Nota Comisión) — misma tabla/columnas
-    // que ya usa el resto del sistema (rodeosListado.js: cargarNotasPorRodeo(),
-    // matrizParticipacion.js), 1 fila por rodeo (rodeo_id UNIQUE, migración 028). Se usa
-    // en /export (columnas "Nota Delegado"/"Nota Comisión"); el resto de los endpoints de
-    // este archivo simplemente no leen estas claves nuevas de `filas`.
-    const { data: notasSecList } = await supabase
-        .from('rodeo_notas_secundarias')
-        .select('rodeo_id, nota_delegado, nota_comision')
-        .in('rodeo_id', rodeoIds);
     const notasSecPorRodeo = {};
     for (const n of (notasSecList || [])) notasSecPorRodeo[n.rodeo_id] = n;
-
-    // Asignaciones
-    const { data: asigs } = await supabase.from('asignaciones')
-        .select('rodeo_id, tipo_persona, estado_designacion, nombre_importado, usuarios_pagados(id, nombre_completo)')
-        .in('rodeo_id', rodeoIds)
-        .eq('estado', 'activo')
-        .neq('estado_designacion', 'rechazado');
 
     const juradosPorRodeo = {}, delegadosPorRodeo = {};
     // Nombre por usuario_pagado_id (mismas asignaciones ya leídas, sin otra
     // consulta) — solo para rotular comentarios de falta de VARIAS cartillas
     // del mismo rodeo (ver cartilla_faltas_comentarios).
     const nombrePorUsuario = {};
+    // Jurados con designación vigente por rodeo — define qué cartillas son
+    // oficiales (ver "Cartillas de varios jurados" arriba).
+    const juradosVigentesPorRodeo = {};
     for (const a of (asigs || [])) {
         if (a.usuarios_pagados?.id && a.usuarios_pagados.nombre_completo) {
             nombrePorUsuario[a.usuarios_pagados.id] = a.usuarios_pagados.nombre_completo;
+        }
+        if (a.tipo_persona === 'jurado' && a.usuarios_pagados?.id) {
+            if (!juradosVigentesPorRodeo[a.rodeo_id]) juradosVigentesPorRodeo[a.rodeo_id] = new Set();
+            juradosVigentesPorRodeo[a.rodeo_id].add(a.usuarios_pagados.id);
         }
         const nombre = a.usuarios_pagados?.nombre_completo || a.nombre_importado;
         if (!nombre) continue;
@@ -158,9 +376,11 @@ async function obtenerDatos(q, paginar = true) {
     const comentDAMap = {};
 
     if (evalIds.length > 0) {
-        const { data: ciclos } = await supabase.from('evaluacion_ciclos')
-            .select('id, evaluacion_id, numero_ciclo, estado, es_ciclo_sin_casos, comentario_sin_casos')
-            .in('evaluacion_id', evalIds);
+        const ciclos = await conPrefijo('evaluacion_ciclos', seleccionarPorLotes({
+            construirConsulta: (opc) => supabase.from('evaluacion_ciclos')
+                .select('id, evaluacion_id, numero_ciclo, estado, es_ciclo_sin_casos, comentario_sin_casos', opc),
+            columna: 'evaluacion_id', ids: evalIds, ordenarPor: 'id'
+        }));
 
         const cicloIds = (ciclos || []).map(c => c.id);
         for (const c of (ciclos || [])) {
@@ -170,9 +390,13 @@ async function obtenerDatos(q, paginar = true) {
         }
 
         if (cicloIds.length > 0) {
-            const { data: casos } = await supabase.from('evaluacion_casos')
-                .select('ciclo_id, tipo_caso, descuento_puntos, resolucion_final, estado')
-                .in('ciclo_id', cicloIds);
+            // Antes: un solo `.in()` de ~640 ciclos (URL de ~28 KB → la API
+            // respondía HTTP 400) y sin paginar (1.491 casos > max_rows 1000).
+            const casos = await conPrefijo('evaluacion_casos', seleccionarPorLotes({
+                construirConsulta: (opc) => supabase.from('evaluacion_casos')
+                    .select('ciclo_id, tipo_caso, descuento_puntos, resolucion_final, estado', opc),
+                columna: 'ciclo_id', ids: cicloIds, ordenarPor: 'id'
+            }));
 
             for (const caso of (casos || [])) {
                 const ciclo = cicloMap[caso.ciclo_id];
@@ -207,18 +431,20 @@ async function obtenerDatos(q, paginar = true) {
             }
 
             // Comentarios del jurado por ciclo (modo descuento_automatico)
-            const { data: comentariosDA } = await supabase
-                .from('evaluacion_comentarios_jurado_ciclo')
-                .select('ciclo_id, comentario, asignacion_id')
-                .in('ciclo_id', cicloIds)
-                .eq('estado', 'enviado');
+            const comentariosDA = await conPrefijo('evaluacion_comentarios_jurado_ciclo', seleccionarPorLotes({
+                construirConsulta: (opc) => supabase.from('evaluacion_comentarios_jurado_ciclo')
+                    .select('ciclo_id, comentario, asignacion_id', opc)
+                    .eq('estado', 'enviado'),
+                columna: 'ciclo_id', ids: cicloIds, ordenarPor: 'id'
+            }));
 
             if (comentariosDA?.length > 0) {
                 const comentAsigIds = [...new Set(comentariosDA.map(c => c.asignacion_id))];
-                const { data: asigNames } = await supabase
-                    .from('asignaciones')
-                    .select('id, nombre_importado, usuarios_pagados(nombre_completo)')
-                    .in('id', comentAsigIds);
+                const asigNames = await conPrefijo('asignaciones (nombres de comentarios)', seleccionarPorLotes({
+                    construirConsulta: (opc) => supabase.from('asignaciones')
+                        .select('id, nombre_importado, usuarios_pagados(nombre_completo)', opc),
+                    columna: 'id', ids: comentAsigIds, ordenarPor: 'id'
+                }));
                 const asigNombreMap = {};
                 for (const a of (asigNames || [])) {
                     asigNombreMap[a.id] = a.usuarios_pagados?.nombre_completo || a.nombre_importado || 'Jurado';
@@ -235,14 +461,11 @@ async function obtenerDatos(q, paginar = true) {
     }
 
     // Cartillas
+    // Cartillas (ya cargadas arriba, en paralelo con el resto).
     const cartillasPorRodeo = {};
-    if (rodeoIds.length > 0) {
-        const { data: cartillas } = await supabase.from('cartillas_jurado')
-            .select('id, rodeo_id, usuario_pagado_id, estado, datos, enviada_en, storage_path_pdf').in('rodeo_id', rodeoIds).eq('es_actual', true);
-        for (const c of (cartillas || [])) {
-            if (!cartillasPorRodeo[c.rodeo_id]) cartillasPorRodeo[c.rodeo_id] = [];
-            cartillasPorRodeo[c.rodeo_id].push(c);
-        }
+    for (const c of (cartillas || [])) {
+        if (!cartillasPorRodeo[c.rodeo_id]) cartillasPorRodeo[c.rodeo_id] = [];
+        cartillasPorRodeo[c.rodeo_id].push(c);
     }
 
     // Construir filas
@@ -252,6 +475,16 @@ async function obtenerDatos(q, paginar = true) {
         const ns    = notasSecPorRodeo[rodeo.id] || null;
         const stats = ev ? (statsPorEval[ev.id] || null) : null;
         const carts = cartillasPorRodeo[rodeo.id] || [];
+        const vigentes = juradosVigentesPorRodeo[rodeo.id] || new Set();
+        const cartillasOficiales = carts
+            .filter(c => c.estado === 'enviada' && vigentes.has(c.usuario_pagado_id))
+            .map(c => {
+                const datos = {};
+                for (const k of CAMPOS_CARTILLA_REPORTE) datos[k] = c.datos?.[k] ?? null;
+                return { id: c.id, usuario_pagado_id: c.usuario_pagado_id, jurado: nombrePorUsuario[c.usuario_pagado_id] || 'Jurado',
+                    enviada_en: c.enviada_en || null, tiene_pdf: !!c.storage_path_pdf, datos };
+            })
+            .sort(compararCartillasOficiales);
         const modoFlujo = ev?.modo_flujo || 'apelacion_jurado';
 
         const c1Obj = ev ? (cicloPorEvalNum[ev.id]?.[1] || null) : null;
@@ -260,9 +493,7 @@ async function obtenerDatos(q, paginar = true) {
         const c2_sin_casos = !!(c2Obj?.es_ciclo_sin_casos);
 
         // Obs jurado legacy (cartillas)
-        const obsJuradoLegacy = carts
-            .filter(c => c.estado === 'enviada' && c.datos?.observaciones_finales?.trim())
-            .map(c => c.datos.observaciones_finales.trim()).join(' | ');
+        const obsJuradoLegacy = textosCartillas(cartillasOficiales, 'observaciones_finales') || '';
 
         // Obs jurado DA (comentarios generales por ciclo)
         let obsJuradoDA = '';
@@ -307,18 +538,20 @@ async function obtenerDatos(q, paginar = true) {
             ? (carts.some(c => c.estado === 'enviada') ? 'enviada'
                 : carts.some(c => c.estado === 'reabierta') ? 'reabierta' : 'borrador')
             : 'sin_cartilla';
-        const fechaEnvioCartilla = carts.find(c => c.estado === 'enviada')?.enviada_en || null;
-        const cartillaEnviada    = carts.find(c => c.estado === 'enviada') || null;
-        const cartilla_id        = cartillaEnviada?.id || null;
-        const cartilla_tiene_pdf = !!(cartillaEnviada?.storage_path_pdf);
+        // Con una sola cartilla oficial se informan su id/fecha como antes; con
+        // varias no se elige ninguna: la pantalla muestra un botón por cartilla
+        // (cartillas_oficiales).
+        const unicaOficial       = cartillasOficiales.length === 1 ? cartillasOficiales[0] : null;
+        const fechaEnvioCartilla = unicaOficial?.enviada_en || null;
+        const cartilla_id        = unicaOficial?.id || null;
+        const cartilla_tiene_pdf = cartillasOficiales.some(o => o.tiene_pdf);
 
         // Mejora Reporte Deportivo — campos operativos de la cartilla del
         // jurado (cartillas_jurado.datos, misma cartilla "enviada" que ya se
         // usa arriba para cartilla_id/cartilla_tiene_pdf — no se agrega
         // ninguna consulta nueva). 'si'/'no' → Sí/No/— igual que en el
         // Reporte Cartillas Jurado (reporte-cartillas.js: helper siNo()).
-        const datosCartilla = cartillaEnviada?.datos || {};
-        const _siNo = (v) => v === 'si' ? 'Sí' : v === 'no' ? 'No' : null;
+        const respuesta = (campo, mapear) => componerRespuestaCartillas(cartillasOficiales, campo, mapear);
 
         // Comentarios de "Faltas disciplinarias/reglamentarias" de TODAS las
         // cartillas enviadas del rodeo (no solo la primera, a diferencia de
@@ -329,14 +562,9 @@ async function obtenerDatos(q, paginar = true) {
         // Sin duplicados (mismo texto con distinto espaciado = uno solo).
         // Usado hoy solo por /export-fin-semana.
         const vistosFaltas = new Set();
-        const cartilla_faltas_comentarios = carts
-            .filter(c => c.estado === 'enviada' && c.datos?.hubo_faltas === 'si'
-                && typeof c.datos.descripcion_faltas === 'string' && c.datos.descripcion_faltas.trim() !== '')
-            .sort((a, b) => String(a.enviada_en || '').localeCompare(String(b.enviada_en || '')))
-            .map(c => ({
-                jurado: nombrePorUsuario[c.usuario_pagado_id] || 'Jurado',
-                comentario: c.datos.descripcion_faltas.trim()
-            }))
+        const cartilla_faltas_comentarios = cartillasOficiales
+            .filter(o => o.datos.hubo_faltas === 'si' && cartillaTexto(o.datos.descripcion_faltas))
+            .map(o => ({ jurado: o.jurado, comentario: o.datos.descripcion_faltas.trim() }))
             .filter(x => {
                 const clave = x.comentario.replace(/\s+/g, ' ').toLowerCase();
                 if (vistosFaltas.has(clave)) return false;
@@ -435,26 +663,34 @@ async function obtenerDatos(q, paginar = true) {
             // Cartilla — campos operativos (mejora Reporte Deportivo). null
             // cuando la cartilla no existe/no fue enviada o el campo no fue
             // respondido (cartillas antiguas o borrador) — nunca inventado.
-            cartilla_hora_inicio:               datosCartilla.hora_inicio || null,
-            cartilla_serie_campeones_2_vueltas: _siNo(datosCartilla.serie_campeones_2_vueltas),
-            cartilla_caseta_adecuada:           _siNo(datosCartilla.caseta_adecuada),
-            cartilla_hubo_faltas:               _siNo(datosCartilla.hubo_faltas),
-            cartilla_hubo_ganado_fuera_peso:    _siNo(datosCartilla.hubo_ganado_fuera_peso),
-            cartilla_hubo_movimiento_rienda:    _siNo(datosCartilla.hubo_movimiento_rienda),
+            // Con varias cartillas oficiales discrepantes: "No (Jurado 1) / Sí (Jurado 2)".
+            cartilla_hora_inicio:               respuesta('hora_inicio', cartillaTexto),
+            cartilla_serie_campeones_2_vueltas: respuesta('serie_campeones_2_vueltas', cartillaSiNo),
+            cartilla_caseta_adecuada:           respuesta('caseta_adecuada', cartillaSiNo),
+            cartilla_caseta_texto:              respuesta('caseta_adecuada', cartillaCumple),
+            cartilla_hubo_faltas:               respuesta('hubo_faltas', cartillaSiNo),
+            cartilla_hubo_ganado_fuera_peso:    respuesta('hubo_ganado_fuera_peso', cartillaSiNo),
+            cartilla_hubo_movimiento_rienda:    respuesta('hubo_movimiento_rienda', cartillaSiNo),
+            // "Algún jurado informó…": resaltados y detalles. Un caso con
+            // faltas nunca queda fuera por una respuesta discrepante.
+            cartilla_alguna_falta:              algunaCartillaResponde(cartillasOficiales, 'hubo_faltas', 'si'),
+            cartilla_algun_ganado_fuera_peso:   algunaCartillaResponde(cartillasOficiales, 'hubo_ganado_fuera_peso', 'si'),
+            cartilla_algun_movimiento_rienda:   algunaCartillaResponde(cartillasOficiales, 'hubo_movimiento_rienda', 'si'),
+            cartilla_alguna_caseta_no_cumple:   algunaCartillaResponde(cartillasOficiales, 'caseta_adecuada', 'no'),
             // Bloque 7 de la cartilla ("Otros antecedentes / varios") — fuente
             // para la nueva columna "Observaciones de Jurado en Rodeo" del
             // Excel general. Distinta de obs_jurado (que en modo apelacion_
             // jurado también lee este mismo campo, pero unido de TODAS las
             // cartillas enviadas del rodeo — ver nota en el diff de esta ronda).
-            cartilla_observaciones_finales: datosCartilla.observaciones_finales?.trim() || null,
+            cartilla_observaciones_finales: textosCartillas(cartillasOficiales, 'observaciones_finales'),
             // Detalle asociado (Excel Detallado) — mismos campos reales,
             // sin transformar todavía; el formateo a texto ocurre en
             // /export-detalle, que es quien decide cómo mostrarlos.
-            cartilla_descripcion_faltas: datosCartilla.descripcion_faltas || null,
+            cartilla_descripcion_faltas: textosCartillas(cartillasOficiales, 'descripcion_faltas', o => o.datos.hubo_faltas === 'si'),
             cartilla_faltas_comentarios,
-            cartilla_clasificacion_peso: datosCartilla.clasificacion_peso || null,
-            cartilla_filas_ganado:       Array.isArray(datosCartilla.filas_ganado) ? datosCartilla.filas_ganado : [],
-            cartilla_registros_rienda:   Array.isArray(datosCartilla.registros_rienda) ? datosCartilla.registros_rienda : []
+            // Cartillas oficiales (orden estable por jurado) — fuente de los
+            // detalles de ganado/rienda y de los botones "Ver cartilla".
+            cartillas_oficiales: cartillasOficiales
         };
     });
 
@@ -613,7 +849,7 @@ router.get('/export', async (req, res) => {
         await wb.xlsx.write(res);
         res.end();
     } catch (e) {
-        res.status(500).json({ error: e.message });
+        if (!res.headersSent) res.status(500).json({ error: mensajeExport('el Reporte Deportivo', e) });
     }
 });
 
@@ -626,49 +862,10 @@ router.get('/export-detalle', async (req, res) => {
 
         const evalIds = filas.filter(f => f.eval_id).map(f => f.eval_id);
 
-        // Ciclos: id → { numero_ciclo, evaluacion_id }
-        const cicloMap = {};
-        if (evalIds.length > 0) {
-            const { data: ciclos } = await supabase
-                .from('evaluacion_ciclos')
-                .select('id, evaluacion_id, numero_ciclo')
-                .in('evaluacion_id', evalIds);
-            for (const c of (ciclos || [])) cicloMap[c.id] = c;
-        }
-
-        // Casos no anulados: evaluacion_id → [casos ordenados]
-        const cicloIds = Object.keys(cicloMap);
-        const casosByEval = {};
-        if (cicloIds.length > 0) {
-            const { data: casos } = await supabase
-                .from('evaluacion_casos')
-                .select(`
-                    id, ciclo_id, evaluacion_id, numero_caso,
-                    tipo_caso, descripcion, video_url,
-                    descuento_puntos, resolucion_final,
-                    comentario_analista, decision_analista,
-                    comentario_comision, decision_comision,
-                    anulado
-                `)
-                .in('ciclo_id', cicloIds)
-                .eq('anulado', false)
-                .order('ciclo_id')
-                .order('numero_caso', { ascending: true });
-            for (const c of (casos || [])) {
-                if (!casosByEval[c.evaluacion_id]) casosByEval[c.evaluacion_id] = [];
-                casosByEval[c.evaluacion_id].push(c);
-            }
-        }
-
-        // comentario_jefe del jefe deportivo (no está en obtenerDatos)
-        const comentJefeByEval = {};
-        if (evalIds.length > 0) {
-            const { data: evJefe } = await supabase
-                .from('evaluaciones')
-                .select('id, comentario_jefe')
-                .in('id', evalIds);
-            for (const e of (evJefe || [])) comentJefeByEval[e.id] = e.comentario_jefe || '';
-        }
+        // Ciclos, casos no anulados (ordenados) y comentario del jefe — misma
+        // carga que /export-fin-semana (cargarCasosDetalle, por lotes y con
+        // errores propagados).
+        const { cicloMap, casosByEval, comentJefeByEval } = await cargarCasosDetalle(evalIds);
 
         // ── Formateo de detalle deportivo (mejora) ──────────────────────────────
         // Consolida filas_ganado[]/registros_rienda[] en UN texto multilínea por
@@ -677,33 +874,8 @@ router.get('/export-detalle', async (req, res) => {
         // listas no tienen relación con los "casos" de evaluación (dimensión
         // distinta), así que cruzarlas fila a fila no tendría sentido y podría
         // multiplicar filas sin motivo. Nunca lanza con datos ausentes/parciales.
-        const fmtGanado = (f) => {
-            if (f.cartilla_hubo_ganado_fuera_peso !== 'Sí') return '—';
-            const partes = [];
-            if (f.cartilla_clasificacion_peso) partes.push(`Clasificación: ${f.cartilla_clasificacion_peso}`);
-            for (const fg of (f.cartilla_filas_ganado || [])) {
-                const linea = [
-                    fg.serie ? `Serie: ${fg.serie}` : '',
-                    fg.cantidad ? `Cant: ${fg.cantidad}` : '',
-                    fg.porcentaje ? `%: ${fg.porcentaje}` : '',
-                    fg.observacion ? `Obs: ${fg.observacion}` : ''
-                ].filter(Boolean).join(' — ');
-                if (linea) partes.push(linea);
-            }
-            return partes.join('\n') || 'Sí (sin registros)';
-        };
-        const fmtRienda = (f) => {
-            if (f.cartilla_hubo_movimiento_rienda !== 'Sí') return '—';
-            const partes = (f.cartilla_registros_rienda || []).map(rr => [
-                rr.nombre_socio ? `${rr.nombre_socio}${rr.rut_socio ? ' (' + rr.rut_socio + ')' : ''}` : '',
-                rr.nro_socio ? `N° socio: ${rr.nro_socio}` : '',
-                rr.nombre_equino ? `Equino: ${rr.nombre_equino}${rr.nro_inscripcion ? ' (N° ' + rr.nro_inscripcion + ')' : ''}` : '',
-                rr.categoria ? `Categoría: ${rr.categoria}` : '',
-                rr.sistema ? `Sistema: ${rr.sistema}` : '',
-                rr.puntaje ? `Puntaje: ${rr.puntaje}` : ''
-            ].filter(Boolean).join(' — ')).filter(Boolean);
-            return partes.join('\n') || 'Sí (sin registros)';
-        };
+        // (fmtGanadoCartillas / fmtRiendaCartillas, a nivel de módulo: un bloque
+        // por cada cartilla oficial que respondió "Sí".)
 
         const TIPO_CASO_LABEL = {
             interpretativa: 'Apreciación',
@@ -761,11 +933,11 @@ router.get('/export-detalle', async (req, res) => {
                 cartilla_serie_campeones_2_vueltas: f.cartilla_serie_campeones_2_vueltas || '—',
                 cartilla_caseta_adecuada:           f.cartilla_caseta_adecuada || '—',
                 cartilla_hubo_faltas:               f.cartilla_hubo_faltas || '—',
-                cartilla_descripcion_faltas:        f.cartilla_hubo_faltas === 'Sí' ? (f.cartilla_descripcion_faltas || '—') : '—',
+                cartilla_descripcion_faltas:        f.cartilla_alguna_falta ? (f.cartilla_descripcion_faltas || '—') : '—',
                 cartilla_hubo_ganado_fuera_peso:    f.cartilla_hubo_ganado_fuera_peso || '—',
-                cartilla_detalle_ganado:            fmtGanado(f),
+                cartilla_detalle_ganado:            fmtGanadoCartillas(f),
                 cartilla_hubo_movimiento_rienda:    f.cartilla_hubo_movimiento_rienda || '—',
-                cartilla_detalle_rienda:            fmtRienda(f)
+                cartilla_detalle_rienda:            fmtRiendaCartillas(f)
             };
 
             if (casos.length === 0) {
@@ -878,7 +1050,7 @@ router.get('/export-detalle', async (req, res) => {
         await wb.xlsx.write(res);
         res.end();
     } catch (e) {
-        res.status(500).json({ error: e.message });
+        if (!res.headersSent) res.status(500).json({ error: mensajeExport('el Reporte Deportivo Detalle', e) });
     }
 });
 
@@ -951,8 +1123,7 @@ router.get('/export-directorio', async (req, res) => {
         const WRAP_COLS = new Set(['descripcion_observado', 'acciones_area_deportiva']);
 
         for (const f of filas) {
-            const casetaTxt = f.cartilla_caseta_adecuada === 'Sí' ? 'Cumple'
-                : f.cartilla_caseta_adecuada === 'No' ? 'No cumple' : '—';
+            const casetaTxt = f.cartilla_caseta_texto || '—';
             const accionesTxt = (f.obs_admin || '').trim() || 'No aplica';
 
             const row = ws1.addRow({
@@ -987,9 +1158,9 @@ router.get('/export-directorio', async (req, res) => {
             // Reglas de color OBLIGATORIAS — rojo + negrita en la celda
             // correspondiente (conviven con el fondo de fila de arriba).
             if (f.resultados_alterados)                     row.getCell('resultado_alterado').font = ROJO_FONT;
-            if (casetaTxt === 'No cumple')                  row.getCell('caseta_jurado').font = ROJO_FONT;
-            if (f.cartilla_hubo_faltas === 'Sí')            row.getCell('faltas').font = ROJO_FONT;
-            if (f.cartilla_hubo_ganado_fuera_peso === 'Sí') row.getCell('ganado_fuera_peso').font = ROJO_FONT;
+            if (f.cartilla_alguna_caseta_no_cumple)  row.getCell('caseta_jurado').font = ROJO_FONT;
+            if (f.cartilla_alguna_falta)             row.getCell('faltas').font = ROJO_FONT;
+            if (f.cartilla_algun_ganado_fuera_peso)  row.getCell('ganado_fuera_peso').font = ROJO_FONT;
         }
 
         // ── Hoja 2: Colleras completas (fuente externa, en vivo, sin filtros) ──
@@ -1070,7 +1241,7 @@ router.get('/export-directorio', async (req, res) => {
         await wb.xlsx.write(res);
         res.end();
     } catch (e) {
-        res.status(500).json({ error: e.message });
+        if (!res.headersSent) res.status(500).json({ error: mensajeExport('el Reporte Directorio', e) });
     }
 });
 
@@ -1252,75 +1423,8 @@ router.get('/export-fin-semana', async (req, res) => {
         // consultas adicionales de casos/ciclos/comentario del jefe que usa
         // /export-detalle (no vienen en obtenerDatos()).
         const evalIdsDetalle = filas.filter(f => f.eval_id).map(f => f.eval_id);
+        const { cicloMap, casosByEval, comentJefeByEval } = await cargarCasosDetalle(evalIdsDetalle);
 
-        const cicloMap = {};
-        if (evalIdsDetalle.length > 0) {
-            const { data: ciclos } = await supabase
-                .from('evaluacion_ciclos')
-                .select('id, evaluacion_id, numero_ciclo')
-                .in('evaluacion_id', evalIdsDetalle);
-            for (const c of (ciclos || [])) cicloMap[c.id] = c;
-        }
-
-        const cicloIdsDetalle = Object.keys(cicloMap);
-        const casosByEval = {};
-        if (cicloIdsDetalle.length > 0) {
-            const { data: casos } = await supabase
-                .from('evaluacion_casos')
-                .select(`
-                    id, ciclo_id, evaluacion_id, numero_caso,
-                    tipo_caso, descripcion, video_url,
-                    descuento_puntos, resolucion_final,
-                    comentario_analista, decision_analista,
-                    comentario_comision, decision_comision,
-                    anulado
-                `)
-                .in('ciclo_id', cicloIdsDetalle)
-                .eq('anulado', false)
-                .order('ciclo_id')
-                .order('numero_caso', { ascending: true });
-            for (const c of (casos || [])) {
-                if (!casosByEval[c.evaluacion_id]) casosByEval[c.evaluacion_id] = [];
-                casosByEval[c.evaluacion_id].push(c);
-            }
-        }
-
-        const comentJefeByEval = {};
-        if (evalIdsDetalle.length > 0) {
-            const { data: evJefe } = await supabase
-                .from('evaluaciones')
-                .select('id, comentario_jefe')
-                .in('id', evalIdsDetalle);
-            for (const e of (evJefe || [])) comentJefeByEval[e.id] = e.comentario_jefe || '';
-        }
-
-        const fmtGanadoDetalle = (f) => {
-            if (f.cartilla_hubo_ganado_fuera_peso !== 'Sí') return '—';
-            const partes = [];
-            if (f.cartilla_clasificacion_peso) partes.push(`Clasificación: ${f.cartilla_clasificacion_peso}`);
-            for (const fg of (f.cartilla_filas_ganado || [])) {
-                const linea = [
-                    fg.serie ? `Serie: ${fg.serie}` : '',
-                    fg.cantidad ? `Cant: ${fg.cantidad}` : '',
-                    fg.porcentaje ? `%: ${fg.porcentaje}` : '',
-                    fg.observacion ? `Obs: ${fg.observacion}` : ''
-                ].filter(Boolean).join(' — ');
-                if (linea) partes.push(linea);
-            }
-            return partes.join('\n') || 'Sí (sin registros)';
-        };
-        const fmtRiendaDetalle = (f) => {
-            if (f.cartilla_hubo_movimiento_rienda !== 'Sí') return '—';
-            const partes = (f.cartilla_registros_rienda || []).map(rr => [
-                rr.nombre_socio ? `${rr.nombre_socio}${rr.rut_socio ? ' (' + rr.rut_socio + ')' : ''}` : '',
-                rr.nro_socio ? `N° socio: ${rr.nro_socio}` : '',
-                rr.nombre_equino ? `Equino: ${rr.nombre_equino}${rr.nro_inscripcion ? ' (N° ' + rr.nro_inscripcion + ')' : ''}` : '',
-                rr.categoria ? `Categoría: ${rr.categoria}` : '',
-                rr.sistema ? `Sistema: ${rr.sistema}` : '',
-                rr.puntaje ? `Puntaje: ${rr.puntaje}` : ''
-            ].filter(Boolean).join(' — ')).filter(Boolean);
-            return partes.join('\n') || 'Sí (sin registros)';
-        };
 
         const TIPO_CASO_LABEL_DETALLE = {
             interpretativa: 'Apreciación',
@@ -1371,11 +1475,11 @@ router.get('/export-fin-semana', async (req, res) => {
                 cartilla_serie_campeones_2_vueltas: f.cartilla_serie_campeones_2_vueltas || '—',
                 cartilla_caseta_adecuada:           f.cartilla_caseta_adecuada || '—',
                 cartilla_hubo_faltas:               f.cartilla_hubo_faltas || '—',
-                cartilla_descripcion_faltas:        f.cartilla_hubo_faltas === 'Sí' ? (f.cartilla_descripcion_faltas || '—') : '—',
+                cartilla_descripcion_faltas:        f.cartilla_alguna_falta ? (f.cartilla_descripcion_faltas || '—') : '—',
                 cartilla_hubo_ganado_fuera_peso:    f.cartilla_hubo_ganado_fuera_peso || '—',
-                cartilla_detalle_ganado:            fmtGanadoDetalle(f),
+                cartilla_detalle_ganado:            fmtGanadoCartillas(f),
                 cartilla_hubo_movimiento_rienda:    f.cartilla_hubo_movimiento_rienda || '—',
-                cartilla_detalle_rienda:            fmtRiendaDetalle(f)
+                cartilla_detalle_rienda:            fmtRiendaCartillas(f)
             };
 
             if (casos.length === 0) {
@@ -1563,7 +1667,7 @@ router.get('/export-fin-semana', async (req, res) => {
         await wb.xlsx.write(res);
         res.end();
     } catch (e) {
-        res.status(500).json({ error: e.message });
+        if (!res.headersSent) res.status(500).json({ error: mensajeExport('el Reporte Fin de Semana', e) });
     }
 });
 

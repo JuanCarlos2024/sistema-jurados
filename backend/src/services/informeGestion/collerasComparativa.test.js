@@ -126,15 +126,42 @@ describe('cargarComparativaColleras (loader)', () => {
         expect(r.motivo).toBe('SIN_TEMPORADA_ACTUAL');
         expect(consultadas).toEqual(['temporadas', 'temporadas']);   // resolverTemporada intenta 2 selects; ninguna tabla nueva
     });
-    test('error del SELECT de historico_colleras_medicion (tabla inexistente): no lanza (leerOpcional), motivo SIN_DATO_HISTORICO_COMPARABLE', async () => {
+    // Integridad de información (Release 2, 2026-12-02): un error técnico ya NO
+    // se muestra como "Sin dato histórico comparable" (eso quedaba reservado a
+    // la ausencia real de datos). Las tablas existen en producción desde su
+    // migración; si una consulta falla, el Reporte Fin de Semana no se genera.
+    test('error del SELECT de historico_colleras_medicion → lanza (nunca se confunde con "sin dato histórico")', async () => {
         const { db } = dbFake({
             temporadas: { data: [{ id: 'T1', nombre: '2026-2027', fecha_inicio: '2026-04-01', fecha_fin: '2027-03-31', activa: true }], error: null },
-            historico_colleras_medicion: { data: null, error: { message: 'relation "historico_colleras_medicion" does not exist' } },
+            historico_colleras_medicion: { data: null, error: { message: 'TypeError: fetch failed' } },
+            colleras_completas_snapshots: { data: [], error: null }
+        });
+        await expect(cargarComparativaColleras({ db, colleras: colleras(41), ahora: AHORA }))
+            .rejects.toThrow(/historico_colleras_medicion: TypeError: fetch failed/);
+    });
+    test('error del SELECT de colleras_completas_snapshots → lanza', async () => {
+        const { db } = dbFake({
+            temporadas: { data: [{ id: 'T1', nombre: '2026-2027', fecha_inicio: '2026-04-01', fecha_fin: '2027-03-31', activa: true }], error: null },
+            historico_colleras_medicion: { data: [], error: null },
+            colleras_completas_snapshots: { data: null, error: { message: 'TypeError: fetch failed' } }
+        });
+        await expect(cargarComparativaColleras({ db, colleras: colleras(41), ahora: AHORA }))
+            .rejects.toThrow(/colleras_completas_snapshots: TypeError: fetch failed/);
+    });
+    test('error al resolver la temporada → lanza (no se trata como "sin temporada")', async () => {
+        const { db } = dbFake({ temporadas: { data: null, error: { message: 'TypeError: fetch failed' } } });
+        await expect(cargarComparativaColleras({ db, colleras: colleras(41), ahora: AHORA }))
+            .rejects.toThrow(/temporadas: TypeError: fetch failed/);
+    });
+    test('sin medición histórica REAL (tabla vacía): sigue mostrando SIN_DATO_HISTORICO_COMPARABLE, no lanza', async () => {
+        const { db } = dbFake({
+            temporadas: { data: [{ id: 'T1', nombre: '2026-2027', fecha_inicio: '2026-04-01', fecha_fin: '2027-03-31', activa: true }], error: null },
+            historico_colleras_medicion: { data: [], error: null },
             colleras_completas_snapshots: { data: [], error: null }
         });
         const r = await cargarComparativaColleras({ db, colleras: colleras(41), ahora: AHORA });
         expect(r.disponible).toBe(false);
         expect(r.motivo).toBe(F.SIN_DATO_HISTORICO_COMPARABLE);
-        expect(r.resumen.actual).toBe(41);   // el resto de la comparativa sigue funcionando
+        expect(r.resumen.actual).toBe(41);
     });
 });

@@ -95,9 +95,11 @@ function crearChain(tabla) {
 beforeEach(() => {
     llamadas = [];
     respuestas = {
+        // SAN CARLOS con la fecha más reciente: queda 1.ª fila con el orden real
+        // del reporte (fecha desc, id desc) — antes el mock ignoraba el orden.
         rodeos: {
             data: [
-                { id: ID_SAN_CARLOS, club: 'SAN CARLOS', asociacion: 'ÑUBLE', fecha: '2026-09-18', tipo_rodeo_nombre: 'Provincial', categoria_rodeo_nombre: 'A', observacion: '' },
+                { id: ID_SAN_CARLOS, club: 'SAN CARLOS', asociacion: 'ÑUBLE', fecha: '2026-09-20', tipo_rodeo_nombre: 'Provincial', categoria_rodeo_nombre: 'A', observacion: '' },
                 { id: ID_PUCON, club: 'PUCON', asociacion: 'CAUTÍN', fecha: '2026-09-19', tipo_rodeo_nombre: 'Provincial', categoria_rodeo_nombre: 'A', observacion: '' },
                 { id: ID_SIN_COMENTARIO, club: 'LA CELIA', asociacion: 'MAULE', fecha: '2026-09-19', tipo_rodeo_nombre: 'Provincial', categoria_rodeo_nombre: 'A', observacion: '' }
             ],

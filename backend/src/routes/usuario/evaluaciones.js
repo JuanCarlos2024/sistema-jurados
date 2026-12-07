@@ -681,23 +681,27 @@ router.get('/temporadas', async (req, res) => {
 router.get('/historial', async (req, res) => {
     const uid = req.usuario.id;
 
-    const { data: usuario } = await supabase
+    // Integridad (Release 2, 2026-12-02): un error técnico ya no se muestra
+    // como un historial vacío ni como 0 situaciones — se informa (500).
+    const { data: usuario, error: errUsuario } = await supabase
         .from('usuarios_pagados')
         .select('tipo_persona')
         .eq('id', uid)
-        .single();
+        .maybeSingle();
+    if (errUsuario) return res.status(500).json({ error: 'No se pudo cargar tu historial de evaluaciones: ' + errUsuario.message });
 
     if (!usuario || usuario.tipo_persona !== 'jurado') {
         return res.json({ total: 0, pagina: 1, limite: HISTORIAL_LIMITE_DEFAULT, filas: [] });
     }
 
-    const { data: asignaciones } = await supabase
+    const { data: asignaciones, error: errAsignaciones } = await supabase
         .from('asignaciones')
         .select('id, categoria_aplicada, rodeos(id, club, fecha, asociacion, tipo_rodeo_nombre, temporada_id)')
         .eq('usuario_pagado_id', uid)
         .eq('estado', 'activo')
         .eq('publicado', true)
         .neq('estado_designacion', 'rechazado');
+    if (errAsignaciones) return res.status(500).json({ error: 'No se pudo cargar tu historial de evaluaciones: ' + errAsignaciones.message });
 
     // Solo rodeos que YA OCURRIERON (fecha <= hoy en Chile) — mismo criterio
     // que GET /usuario/resumen/desempeno (ver su comentario): un rodeo futuro
@@ -719,7 +723,9 @@ router.get('/historial', async (req, res) => {
     const rodeoIds = [...new Set(filasBase.map(a => a.rodeos.id))];
     const asigIds  = filasBase.map(a => a.id);
 
-    const [{ data: evals }, { data: notas }, situaciones] = await Promise.all([
+    let evals, notas, situaciones;
+    try {
+    const [rEvals, rNotas, sit] = await Promise.all([
         rodeoIds.length
             ? supabase.from('evaluaciones')
                 .select('id, rodeo_id, estado, resultados_alterados')
@@ -746,6 +752,12 @@ router.get('/historial', async (req, res) => {
             : Promise.resolve({ data: [] }),
         calcularSituacionesPorRodeo(rodeoIds)
     ]);
+    if (rEvals.error) throw new Error('evaluaciones: ' + rEvals.error.message);
+    if (rNotas.error) throw new Error('notas_rodeo: ' + rNotas.error.message);
+    evals = rEvals.data; notas = rNotas.data; situaciones = sit;
+    } catch (e) {
+        return res.status(500).json({ error: 'No se pudo cargar tu historial de evaluaciones: ' + e.message + '. Intenta nuevamente.' });
+    }
 
     const evalMap = {};
     (evals || []).forEach(e => { evalMap[e.rodeo_id] = e; });
@@ -826,7 +838,7 @@ router.get('/historial', async (req, res) => {
 router.get('/:id/detalle-historial', async (req, res) => {
     const evalId = req.params.id;
 
-    const { data: ev } = await supabase
+    const { data: ev, error: errEv } = await supabase
         .from('evaluaciones')
         .select(`
             id, estado, resultados_alterados, observacion_general,
@@ -836,14 +848,16 @@ router.get('/:id/detalle-historial', async (req, res) => {
         .eq('id', evalId)
         .eq('es_historica_importacion', false)
         .eq('anulada', false)
-        .single();
+        .maybeSingle();
+    // Integridad (Release 2): un fallo de consulta no se presenta como "no encontrada".
+    if (errEv) return res.status(500).json({ error: 'No se pudo cargar el detalle de la evaluación: evaluaciones: ' + errEv.message + '. Intenta nuevamente.' });
 
     if (!ev) return res.status(404).json({ error: 'Evaluación no encontrada' });
     if (!['publicado', 'cerrado'].includes(ev.estado)) {
         return res.status(403).json({ error: 'La evaluación aún no ha sido publicada' });
     }
 
-    const { data: asignacion } = await supabase
+    const { data: asignacion, error: errAsig } = await supabase
         .from('asignaciones')
         .select('id, categoria_aplicada')
         .eq('usuario_pagado_id', req.usuario.id)
@@ -852,14 +866,17 @@ router.get('/:id/detalle-historial', async (req, res) => {
         .eq('publicado', true)
         .neq('estado_designacion', 'rechazado')
         .limit(1)
-        .single();
+        .maybeSingle();
+    if (errAsig) return res.status(500).json({ error: 'No se pudo cargar el detalle de la evaluación: asignaciones: ' + errAsig.message + '. Intenta nuevamente.' });
 
     if (!asignacion) return res.status(403).json({ error: 'No tienes asignación activa en este rodeo' });
 
     // Sin filtrar por "fuente" — mismo criterio que GET /historial (ver su
     // comentario): la nota se muestra tal cual está en notas_rodeo, igual que
     // en Hoja de Vida.
-    const [{ data: notaRow }, { data: datosMonitor }, situaciones] = await Promise.all([
+    let notaRow, datosMonitor, situaciones;
+    try {
+    const [rNota, rMonitor, sit] = await Promise.all([
         supabase.from('notas_rodeo').select('nota').eq('asignacion_id', asignacion.id).maybeSingle(),
         supabase.from('datos_monitor_rodeo')
             .select('puntaje_oficial_1er, puntaje_oficial_2do, puntaje_oficial_3er')
@@ -867,6 +884,12 @@ router.get('/:id/detalle-historial', async (req, res) => {
             .maybeSingle(),
         calcularSituacionesPorRodeo([ev.rodeo.id])
     ]);
+    if (rNota.error) throw new Error('notas_rodeo: ' + rNota.error.message);
+    if (rMonitor.error) throw new Error('datos_monitor_rodeo: ' + rMonitor.error.message);
+    notaRow = rNota.data; datosMonitor = rMonitor.data; situaciones = sit;
+    } catch (e) {
+        return res.status(500).json({ error: 'No se pudo cargar el detalle de la evaluación: ' + e.message + '. Intenta nuevamente.' });
+    }
 
     // Mismo texto de respaldo tanto si alteró como si no — nunca se presenta
     // como "fundamento de una alteración" cuando resultados_alterados=false

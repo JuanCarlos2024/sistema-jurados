@@ -203,14 +203,18 @@ function fmtP(v)   { return (v !== null && v !== undefined) ? v : '—'; }
 // valores 'Sí'/'No'/null calculados por el backend). Solo transforman el
 // TEXTO visible en esta tabla — nunca el dato ni el Excel. null (dato no
 // informado) se muestra como "—", nunca como "NO".
+// Con varias cartillas oficiales discrepantes el backend entrega el texto
+// compuesto ("No (Jurado 1) / Sí (Jurado 2)"), que se muestra tal cual.
 function fmtSiNoCartilla(v) {
     if (v === 'Sí') return 'SI';
     if (v === 'No') return 'NO';
+    if (typeof v === 'string' && v.trim() !== '') return sanitizar(v);
     return '<span style="color:var(--gris);">—</span>';
 }
-function fmtCasetaCartilla(v) {
+function fmtCasetaCartilla(v, textoCompuesto) {
     if (v === 'Sí') return 'CUMPLE';
     if (v === 'No') return 'NO CUMPLE';
+    if (typeof textoCompuesto === 'string' && textoCompuesto.trim() !== '') return sanitizar(textoCompuesto);
     return '<span style="color:var(--gris);">—</span>';
 }
 
@@ -262,8 +266,12 @@ function renderFila(f) {
     const ofi = `1°: ${fmtP(f.puntaje_oficial_1er)} | 2°: ${fmtP(f.puntaje_oficial_2do)} | 3°: ${fmtP(f.puntaje_oficial_3er)}`;
     const rev = `1°: ${fmtP(f.puntaje_analista_1er)} | 2°: ${fmtP(f.puntaje_analista_2do)} | 3°: ${fmtP(f.puntaje_analista_3er)}`;
 
-    const cartillaCell = f.cartilla_tiene_pdf
-        ? `<button class="btn btn-pequeño btn-outline" onclick="verPdfCartilla('${f.cartilla_id}')">Ver cartilla</button>`
+    // Varias cartillas oficiales: un botón por jurado (no se elige ninguna).
+    const conPdf = (f.cartillas_oficiales || []).filter(o => o.tiene_pdf);
+    const cartillaCell = conPdf.length > 1
+        ? conPdf.map(o => `<button class="btn btn-pequeño btn-outline" style="margin:1px 0;" title="${sanitizar(o.jurado)}" onclick="verPdfCartilla('${o.id}')">Ver cartilla — ${sanitizar(o.jurado)}</button>`).join('<br>')
+        : f.cartilla_tiene_pdf
+        ? `<button class="btn btn-pequeño btn-outline" onclick="verPdfCartilla('${f.cartilla_id || conPdf[0]?.id}')">Ver cartilla</button>`
         : f.estado_cartilla === 'enviada'
             ? '<span style="color:#148f77;font-weight:600;font-size:11px;">Enviada</span>'
             : `<span style="color:var(--gris);font-size:11px;">${CARTILLA_LABEL[f.estado_cartilla] || f.estado_cartilla}</span>`;
@@ -304,7 +312,7 @@ function renderFila(f) {
         <td style="font-size:11px;white-space:nowrap;">${rev}</td>
         <td style="text-align:center;">${altBadge}</td>
         <td style="text-align:center;font-size:11px;">${fmtSiNoCartilla(f.cartilla_serie_campeones_2_vueltas)}</td>
-        <td style="text-align:center;font-size:11px;">${fmtCasetaCartilla(f.cartilla_caseta_adecuada)}</td>
+        <td style="text-align:center;font-size:11px;">${fmtCasetaCartilla(f.cartilla_caseta_adecuada, f.cartilla_caseta_texto)}</td>
         <td style="text-align:center;font-size:11px;">${fmtSiNoCartilla(f.cartilla_hubo_faltas)}</td>
         <td style="text-align:center;font-size:11px;">${fmtSiNoCartilla(f.cartilla_hubo_ganado_fuera_peso)}</td>
         <td class="num-col">${renderCicloCell(f, 1)}</td>

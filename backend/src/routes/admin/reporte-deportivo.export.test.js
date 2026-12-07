@@ -120,10 +120,13 @@ async function cargarHoja(query) {
 }
 
 // Fila (1-based, sin encabezado) de cada rodeo según el orden `data.rodeos` arriba.
-const FILA_CON_NOTAS   = 2;
-const FILA_SIN_NOTAS   = 3;
-const FILA_SIN_EVAL    = 4;
-const FILA_DOS_JURADOS = 5;
+// Orden real de las filas: fecha descendente y, a igual fecha, id descendente
+// (Release 2 de integridad: el orden lo aplica el servidor; antes el mock lo
+// ignoraba y las filas salían en el orden del fixture).
+const FILA_DOS_JURADOS = 2;   // 20/09
+const FILA_SIN_NOTAS   = 3;   // 19/09, id f530…
+const FILA_SIN_EVAL    = 4;   // 19/09, id 6084…
+const FILA_CON_NOTAS   = 5;   // 18/09
 
 describe('GET /export — columnas nuevas después de Nota Final', () => {
     test('CASO A: orden exacto de columnas (35 en total; Nota Delegado/Comisión/Total Casos WSP consecutivas después de Nota Final)', async () => {

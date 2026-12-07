@@ -54,7 +54,9 @@ beforeEach(() => {
         asignaciones: {
             data: [
                 { rodeo_id: R1, tipo_persona: 'jurado', estado_designacion: 'aceptado', nombre_importado: null, usuarios_pagados: { id: U1, nombre_completo: 'Juan Pérez' } },
-                { rodeo_id: R1, tipo_persona: 'jurado', estado_designacion: 'aceptado', nombre_importado: null, usuarios_pagados: { id: U2, nombre_completo: 'María Muñoz' } }
+                { rodeo_id: R1, tipo_persona: 'jurado', estado_designacion: 'aceptado', nombre_importado: null, usuarios_pagados: { id: U2, nombre_completo: 'María Muñoz' } },
+                // Jurado de MULCHÉN (su cartilla solo es oficial si tiene designación vigente en ese rodeo).
+                { rodeo_id: R2, tipo_persona: 'jurado', estado_designacion: 'aceptado', nombre_importado: null, usuarios_pagados: { id: U2, nombre_completo: 'María Muñoz' } }
             ],
             error: null
         },
@@ -191,7 +193,8 @@ describe('Reporte Fin de Semana — Falta disciplinaria / reglamentaria', () => 
         const consultas = supabase.from.mock.calls.filter(c => c[0] === 'cartillas_jurado');
         expect(consultas.length).toBe(1);
         const inRodeo = llamadas.find(l => l.tabla === 'cartillas_jurado' && l.m === 'in');
-        expect(inRodeo.args).toEqual(['rodeo_id', [R1, R2, R3]]);
+        expect(inRodeo.args[0]).toBe('rodeo_id');
+        expect([...inRodeo.args[1]].sort()).toEqual([R1, R2, R3]);   // los 3 rodeos en un solo lote (el orden sigue al de los rodeos: fecha desc, id desc)
         expect(llamadas).toContainEqual({ tabla: 'cartillas_jurado', m: 'eq', args: ['es_actual', true] });
     });
 });
@@ -305,11 +308,18 @@ describe('Otros exportes y hojas sin cambios', () => {
         expect(headers).not.toContain('Acciones Área Deportiva');
     });
 
-    test('CASO 13: Exportar Excel Detallado sin cambios (27 columnas; Descripción de la Falta = primera cartilla enviada, como antes)', async () => {
+    function filaDetalleDe(ws, club) {
+        for (let r = 2; r <= ws.rowCount; r++) if (String(ws.getRow(r).getCell(1).value || '').startsWith(club)) return ws.getRow(r);
+        throw new Error('sin fila para ' + club);
+    }
+
+    test('CASO 13: Exportar Excel Detallado (27 columnas; Descripción de la Falta = TODAS las cartillas oficiales con falta, rotuladas por jurado — regla 2026-12-07)', async () => {
         respuestas.cartillas_jurado.data.push(cartilla('c3', R1, U2, { hubo_faltas: 'si', descripcion_faltas: 'Segunda falta.' }));
         const ws = (await libro('/export-detalle')).getWorksheet('Reporte Deportivo Detalle');
         expect(ws.getRow(1).values.slice(1)).toEqual(HEADERS_DETALLE);
-        expect(ws.getRow(2).getCell(23).value).toBe('Jinete golpea al novillo con puerta.');
+        // Fila de R1 (LOS ÁNGELES) buscada por club: los 3 rodeos tienen la misma fecha y
+        // el orden real del reporte desempata por id (Release 2 de integridad).
+        expect(filaDetalleDe(ws, 'LOS ÁNGELES').getCell(23).value).toBe('Juan Pérez: Jinete golpea al novillo con puerta. | María Muñoz: Segunda falta.');
     });
 
     test('CASO 14: hojas "Detalle" y "Colleras completas" del Reporte Fin de Semana siguen generándose igual', async () => {
@@ -317,7 +327,7 @@ describe('Otros exportes y hojas sin cambios', () => {
         expect(wb.worksheets.map(w => w.name)).toEqual(['Reporte Fin de Semana', 'Detalle', 'Colleras completas']);
         const det = wb.getWorksheet('Detalle');
         expect(det.getRow(1).values.slice(1)).toEqual(HEADERS_DETALLE);
-        expect(det.getRow(2).getCell(23).value).toBe('Jinete golpea al novillo con puerta.');
+        expect(filaDetalleDe(det, 'LOS ÁNGELES').getCell(23).value).toBe('Jinete golpea al novillo con puerta.');
         const col = wb.getWorksheet('Colleras completas');
         expect(String(col.getCell(1, 1).value)).toMatch(/COLLERAS COMPLETAS AL/);
     });

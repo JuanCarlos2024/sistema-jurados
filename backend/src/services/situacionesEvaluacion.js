@@ -14,6 +14,7 @@
 // respuestas pero también causaba falsos "0").
 // ═════════════════════════════════════════════════════════════════════════
 const supabase = require('../config/supabase');
+const { seleccionarPorLotes } = require('./consultaPorLotes');
 
 const PAGINA_SITUACIONES = 900; // paginación defensiva — mismo criterio que hojavida.js
 
@@ -24,37 +25,31 @@ const TIPO_SITUACION_SIGLA = { reglamentaria: 'R', interpretativa: 'A', informat
 const ORDEN_TIPOS_SITUACION = ['reglamentaria', 'interpretativa', 'informativo'];
 
 // Devuelve { porRodeo: {rodeo_id: cantidad}, porTipoPorRodeo: {rodeo_id: {tipo_caso: cantidad}} }.
+//
+// Integridad de información (Release 2, 2026-12-02): las consultas van por
+// lotes de 150 IDs con paginación completa (consultaPorLotes.js) — antes un
+// solo `.in()` y, si una página de casos fallaba, se devolvía un conteo
+// PARCIAL como si fuera completo.
+// Cualquier error se LANZA en todos los consumidores (Hoja de Vida y Portal
+// del Jurado): "0 situaciones" queda reservado para la ausencia real de
+// casos, nunca para información que no se pudo recuperar. Los consumidores
+// responden 500 con el motivo.
 async function calcularSituacionesPorRodeo(rodeoIds) {
     const resultado = { porRodeo: {}, porTipoPorRodeo: {} };
     if (!rodeoIds.length) return resultado;
 
-    const { data: evals } = await supabase
-        .from('evaluaciones')
-        .select('id, rodeo_id')
-        .in('rodeo_id', rodeoIds);
-    if (!evals || evals.length === 0) return resultado;
+    const evals = await seleccionarPorLotes({
+        construirConsulta: (opc) => supabase.from('evaluaciones').select('id, rodeo_id', opc),
+        columna: 'rodeo_id', ids: rodeoIds, ordenarPor: 'id'
+    }).catch(e => { throw new Error('evaluaciones: ' + e.message); });
+    if (evals.length === 0) return resultado;
+    const casos = await seleccionarPorLotes({
+        construirConsulta: (opc) => supabase.from('evaluacion_casos').select('evaluacion_id, tipo_caso', opc).eq('anulado', false),
+        columna: 'evaluacion_id', ids: evals.map(e => e.id), ordenarPor: 'id', tamanoPagina: PAGINA_SITUACIONES
+    }).catch(e => { throw new Error('evaluacion_casos: ' + e.message); });
 
     const evalToRodeo = {};
     evals.forEach(e => { evalToRodeo[e.id] = e.rodeo_id; });
-    const evaluacionIds = evals.map(e => e.id);
-
-    let casos = [];
-    {
-        let offset = 0;
-        while (true) {
-            const { data: pagina, error } = await supabase
-                .from('evaluacion_casos')
-                .select('evaluacion_id, tipo_caso')
-                .in('evaluacion_id', evaluacionIds)
-                .eq('anulado', false)
-                .range(offset, offset + PAGINA_SITUACIONES - 1);
-            if (error) break;
-            const filas = pagina || [];
-            casos = casos.concat(filas);
-            if (filas.length < PAGINA_SITUACIONES) break;
-            offset += PAGINA_SITUACIONES;
-        }
-    }
 
     for (const c of casos) {
         const rodeoId = evalToRodeo[c.evaluacion_id];
