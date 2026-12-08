@@ -5,6 +5,8 @@ const ExcelJS = require('exceljs');
 const { obtenerCollerasCompletas } = require('../../services/colleras-completas');
 const { cargarComparativaColleras } = require('../../services/informeGestion/collerasComparativa');
 const { seleccionarPorLotes, seleccionarPaginado } = require('../../services/consultaPorLotes');
+// Release 5 (rendimiento): lotes en paralelo (resultado en el mismo orden; mismas garantías).
+const CONCURRENCIA_LOTES = 4;
 
 // ── Integridad de la información (incidente 2026-12-02, Release 2) ─────────
 // Antes, salvo la consulta de rodeos, TODAS las consultas de obtenerDatos()
@@ -128,14 +130,14 @@ async function cargarCasosDetalle(evalIds) {
     const comentJefeByEval = {};
     if (!evalIds.length) return { cicloMap, casosByEval, comentJefeByEval };
 
-    const ciclos = await conPrefijo('evaluacion_ciclos', seleccionarPorLotes({
+    const ciclos = await conPrefijo('evaluacion_ciclos', seleccionarPorLotes({ concurrencia: CONCURRENCIA_LOTES,
         construirConsulta: (opc) => supabase.from('evaluacion_ciclos').select('id, evaluacion_id, numero_ciclo', opc),
         columna: 'evaluacion_id', ids: evalIds, ordenarPor: 'id'
     }));
     for (const c of ciclos) cicloMap[c.id] = c;
 
     const cicloIds = Object.keys(cicloMap);
-    const casos = await conPrefijo('evaluacion_casos', seleccionarPorLotes({
+    const casos = await conPrefijo('evaluacion_casos', seleccionarPorLotes({ concurrencia: CONCURRENCIA_LOTES,
         construirConsulta: (opc) => supabase.from('evaluacion_casos')
             .select(`
                 id, ciclo_id, evaluacion_id, numero_caso,
@@ -158,7 +160,7 @@ async function cargarCasosDetalle(evalIds) {
         casosByEval[c.evaluacion_id].push(c);
     }
 
-    const evJefe = await conPrefijo('evaluaciones (comentario jefe)', seleccionarPorLotes({
+    const evJefe = await conPrefijo('evaluaciones (comentario jefe)', seleccionarPorLotes({ concurrencia: CONCURRENCIA_LOTES,
         construirConsulta: (opc) => supabase.from('evaluaciones').select('id, comentario_jefe', opc),
         columna: 'id', ids: evalIds, ordenarPor: 'id'
     }));
@@ -248,7 +250,7 @@ async function obtenerDatos(q, paginar = true) {
         // que la API corta en 1000 sin avisar), por lotes si hay filtro de
         // persona y paginados siempre.
         rodeos = rodeoIdsFiltro
-            ? await conPrefijo('rodeos', seleccionarPorLotes({
+            ? await conPrefijo('rodeos', seleccionarPorLotes({ concurrencia: CONCURRENCIA_LOTES,
                 construirConsulta: (opc) => filtrarRodeos(supabase.from('rodeos').select(COLS_RODEO, opc)),
                 columna: 'id', ids: rodeoIdsFiltro, ordenarPor: 'id'
             }))
@@ -269,7 +271,7 @@ async function obtenerDatos(q, paginar = true) {
     // filtros y columnas que antes.
     const [evaluaciones, datosMonitorList, notasSecList, asigs, cartillas] = await Promise.all([
         // Evaluaciones (evaluaciones.rodeo_id es UNIQUE: el orden no cambia el mapa).
-        conPrefijo('evaluaciones', seleccionarPorLotes({
+        conPrefijo('evaluaciones', seleccionarPorLotes({ concurrencia: CONCURRENCIA_LOTES,
             construirConsulta: (opc) => {
                 let q = supabase.from('evaluaciones')
                     .select(`
@@ -289,7 +291,7 @@ async function obtenerDatos(q, paginar = true) {
             columna: 'rodeo_id', ids: rodeoIds, ordenarPor: 'id'
         })),
         // Datos del monitor (1 fila por rodeo).
-        conPrefijo('datos_monitor_rodeo', seleccionarPorLotes({
+        conPrefijo('datos_monitor_rodeo', seleccionarPorLotes({ concurrencia: CONCURRENCIA_LOTES,
             construirConsulta: (opc) => supabase.from('datos_monitor_rodeo')
                 .select('rodeo_id, puntaje_oficial_1er, puntaje_oficial_2do, puntaje_oficial_3er, comentario_monitor', opc),
             columna: 'rodeo_id', ids: rodeoIds, ordenarPor: 'id'
@@ -299,14 +301,14 @@ async function obtenerDatos(q, paginar = true) {
         // matrizParticipacion.js), 1 fila por rodeo (rodeo_id UNIQUE, migración 028). Se usa
         // en /export (columnas "Nota Delegado"/"Nota Comisión"); el resto de los endpoints de
         // este archivo simplemente no leen estas claves nuevas de `filas`.
-        conPrefijo('rodeo_notas_secundarias', seleccionarPorLotes({
+        conPrefijo('rodeo_notas_secundarias', seleccionarPorLotes({ concurrencia: CONCURRENCIA_LOTES,
             construirConsulta: (opc) => supabase.from('rodeo_notas_secundarias')
                 .select('rodeo_id, nota_delegado, nota_comision', opc),
             columna: 'rodeo_id', ids: rodeoIds, ordenarPor: 'id'
         })),
         // Asignaciones (orden por id: el orden de los nombres dentro de
         // "Jurado(s)"/"Delegado Rentado" queda estable entre descargas).
-        conPrefijo('asignaciones', seleccionarPorLotes({
+        conPrefijo('asignaciones', seleccionarPorLotes({ concurrencia: CONCURRENCIA_LOTES,
             construirConsulta: (opc) => supabase.from('asignaciones')
                 .select('id, rodeo_id, tipo_persona, estado_designacion, nombre_importado, usuarios_pagados(id, nombre_completo)', opc)
                 .eq('estado', 'activo')
@@ -316,7 +318,7 @@ async function obtenerDatos(q, paginar = true) {
         // Cartillas vigentes (es_actual). El orden por id solo sirve a la
         // paginación: NUNCA decide qué cartilla se muestra (ver "Cartillas de
         // varios jurados" arriba).
-        conPrefijo('cartillas_jurado', seleccionarPorLotes({
+        conPrefijo('cartillas_jurado', seleccionarPorLotes({ concurrencia: CONCURRENCIA_LOTES,
             construirConsulta: (opc) => supabase.from('cartillas_jurado')
                 .select('id, rodeo_id, usuario_pagado_id, estado, datos, enviada_en, storage_path_pdf', opc)
                 .eq('es_actual', true),
@@ -376,7 +378,7 @@ async function obtenerDatos(q, paginar = true) {
     const comentDAMap = {};
 
     if (evalIds.length > 0) {
-        const ciclos = await conPrefijo('evaluacion_ciclos', seleccionarPorLotes({
+        const ciclos = await conPrefijo('evaluacion_ciclos', seleccionarPorLotes({ concurrencia: CONCURRENCIA_LOTES,
             construirConsulta: (opc) => supabase.from('evaluacion_ciclos')
                 .select('id, evaluacion_id, numero_ciclo, estado, es_ciclo_sin_casos, comentario_sin_casos', opc),
             columna: 'evaluacion_id', ids: evalIds, ordenarPor: 'id'
@@ -392,7 +394,7 @@ async function obtenerDatos(q, paginar = true) {
         if (cicloIds.length > 0) {
             // Antes: un solo `.in()` de ~640 ciclos (URL de ~28 KB → la API
             // respondía HTTP 400) y sin paginar (1.491 casos > max_rows 1000).
-            const casos = await conPrefijo('evaluacion_casos', seleccionarPorLotes({
+            const casos = await conPrefijo('evaluacion_casos', seleccionarPorLotes({ concurrencia: CONCURRENCIA_LOTES,
                 construirConsulta: (opc) => supabase.from('evaluacion_casos')
                     .select('ciclo_id, tipo_caso, descuento_puntos, resolucion_final, estado', opc),
                 columna: 'ciclo_id', ids: cicloIds, ordenarPor: 'id'
@@ -431,7 +433,7 @@ async function obtenerDatos(q, paginar = true) {
             }
 
             // Comentarios del jurado por ciclo (modo descuento_automatico)
-            const comentariosDA = await conPrefijo('evaluacion_comentarios_jurado_ciclo', seleccionarPorLotes({
+            const comentariosDA = await conPrefijo('evaluacion_comentarios_jurado_ciclo', seleccionarPorLotes({ concurrencia: CONCURRENCIA_LOTES,
                 construirConsulta: (opc) => supabase.from('evaluacion_comentarios_jurado_ciclo')
                     .select('ciclo_id, comentario, asignacion_id', opc)
                     .eq('estado', 'enviado'),
@@ -440,7 +442,7 @@ async function obtenerDatos(q, paginar = true) {
 
             if (comentariosDA?.length > 0) {
                 const comentAsigIds = [...new Set(comentariosDA.map(c => c.asignacion_id))];
-                const asigNames = await conPrefijo('asignaciones (nombres de comentarios)', seleccionarPorLotes({
+                const asigNames = await conPrefijo('asignaciones (nombres de comentarios)', seleccionarPorLotes({ concurrencia: CONCURRENCIA_LOTES,
                     construirConsulta: (opc) => supabase.from('asignaciones')
                         .select('id, nombre_importado, usuarios_pagados(nombre_completo)', opc),
                     columna: 'id', ids: comentAsigIds, ordenarPor: 'id'

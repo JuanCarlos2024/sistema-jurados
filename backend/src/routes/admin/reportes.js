@@ -13,6 +13,8 @@ const { obtenerRetencion } = require('../../services/calculo');
 const { obtenerResumenJurados } = require('../../services/resumenJurados');
 const { cargarDatosExportEvaluaciones, cargarDatosExportJurados } = require('../../services/reportesEvaluacionTecnicaExport');
 const { seleccionarPorLotes, seleccionarPaginado } = require('../../services/consultaPorLotes');
+// Release 5 (rendimiento): lotes en paralelo (resultado en el mismo orden; mismas garantías).
+const CONCURRENCIA_LOTES = 4;
 
 // ─── Helper: construir rango de fechas desde filtros ──────────
 function buildRango(año, mes, fechaDesde, fechaHasta) {
@@ -87,7 +89,7 @@ const esPagable = (a) => a.estado_designacion !== 'rechazado';
 async function agregarBonos(asignaciones) {
     if (!asignaciones.length) return asignaciones;
     const ids = asignaciones.map(a => a.id);
-    const bonos = await seleccionarPorLotes({
+    const bonos = await seleccionarPorLotes({ concurrencia: CONCURRENCIA_LOTES,
         construirConsulta: (opc) => supabase.from('bonos_solicitados')
             .select('id, asignacion_id, estado, monto_aprobado, monto_solicitado, distancia_declarada, created_at', opc),
         columna: 'asignacion_id', ids, ordenarPor: 'id'
@@ -514,18 +516,18 @@ router.get('/bonos-por-persona', async (req, res) => {
             return q;
         };
         const filasBonos = await conPrefijo('bonos_solicitados', asigIds !== null
-            ? seleccionarPorLotes({ construirConsulta: construirBonos, columna: 'asignacion_id', ids: asigIds, ordenarPor: 'id' })
+            ? seleccionarPorLotes({ concurrencia: CONCURRENCIA_LOTES, construirConsulta: construirBonos, columna: 'asignacion_id', ids: asigIds, ordenarPor: 'id' })
             : seleccionarPaginado({ construirConsulta: construirBonos, ordenarPor: 'id' }));
 
         // Asignación y rodeo de cada bono (antes: embebidos con !inner — un bono
         // sin asignación o sin rodeo no se lista, igual que antes).
         const idsAsig = [...new Set(filasBonos.map(b => b.asignacion_id).filter(Boolean))];
-        const asigsBono = idsAsig.length ? await conPrefijo('asignaciones', seleccionarPorLotes({
+        const asigsBono = idsAsig.length ? await conPrefijo('asignaciones', seleccionarPorLotes({ concurrencia: CONCURRENCIA_LOTES,
             construirConsulta: (opc) => supabase.from('asignaciones').select('id, tipo_persona, rodeo_id, estado_designacion', opc),
             columna: 'id', ids: idsAsig, ordenarPor: 'id'
         })) : [];
         const idsRodeo = [...new Set(asigsBono.map(a => a.rodeo_id).filter(Boolean))];
-        const rodeosBono = idsRodeo.length ? await conPrefijo('rodeos', seleccionarPorLotes({
+        const rodeosBono = idsRodeo.length ? await conPrefijo('rodeos', seleccionarPorLotes({ concurrencia: CONCURRENCIA_LOTES,
             construirConsulta: (opc) => supabase.from('rodeos').select('id, club, asociacion, fecha, tipo_rodeo_nombre', opc),
             columna: 'id', ids: idsRodeo, ordenarPor: 'id'
         })) : [];

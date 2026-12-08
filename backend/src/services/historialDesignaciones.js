@@ -23,6 +23,7 @@
  *   - Un evento antiguo nunca se reescribe por uno posterior.
  */
 const supabase = require('../config/supabase');
+const { mapConcurrente } = require('./consultaPorLotes');
 const { DECISION, ETIQUETA_DECISION, clasificarDecisionFila, indexarEvidencia } = require('./evidenciaDecisionPropuesta');
 const { FUENTE_CATEGORIA, categoriaJurado } = require('./categoriaJurado');
 
@@ -73,14 +74,39 @@ async function traerPaginado(construir) {
     return filas;
 }
 
-async function traerPorLotes(ids, construir) {
+// Release 5 (rendimiento): lotes en paralelo (hasta 4), filas en el MISMO
+// orden que antes (por lote); mismo manejo de errores (todo o nada).
+// Auditoría: ~5 movimientos por designación → con 150 ids un lote se acerca a
+// una página completa (900) y exige una 2.ª página EN SECUENCIA. Con lotes de
+// 75 ids y más lotes en paralelo se evita esa espera (mismas filas, mismo orden
+// por lote; el resultado final se ordena igual que antes, por lote).
+const LOTE_AUDITORIA = { tamano: 75, concurrencia: 8 };
+async function traerPorLotes(ids, construir, { tamano = LOTE_IN, concurrencia = 4 } = {}) {
     const unicos = [...new Set((ids || []).filter(Boolean).map(String))];
-    const filas = [];
-    for (let i = 0; i < unicos.length; i += LOTE_IN) {
-        const lote = unicos.slice(i, i + LOTE_IN);
-        filas.push(...await traerPaginado(() => construir(lote)));
-    }
-    return filas;
+    const lotes = [];
+    for (let i = 0; i < unicos.length; i += tamano) lotes.push(unicos.slice(i, i + tamano));
+    const porLote = await mapConcurrente(lotes, concurrencia, (lote) => traerPaginado(() => construir(lote)));
+    return porLote.flat();
+}
+
+// Release 5 (rendimiento): de explicacion_json y metricas_json (~1,3 MB por
+// temporada) el historial usa solo explicacion_json.jurado_propuesto (completo)
+// y metricas_json.revision_administrativa / advertencias_aceptadas. Se leen esos
+// subcampos (PostgREST `->`) y se reconstruye la MISMA forma de objeto, de modo
+// que el resto del código (línea de tiempo, categoría, evidencia) no cambia.
+const SELECT_DETALLE = 'id, propuesta_id, rodeo_id, jurado_id_propuesto, jurado_id_seleccionado, estado_revision, origen_seleccion, '
+    + 'exp_jp:explicacion_json->jurado_propuesto, met_ra:metricas_json->revision_administrativa, met_aa:metricas_json->advertencias_aceptadas, created_at, updated_at';
+function reconstruirDetalle(d) {
+    if (!d || !('exp_jp' in d)) return d;               // fila ya completa (simulaciones de prueba)
+    const { exp_jp, met_ra, met_aa, ...resto } = d;
+    const metricas = {};
+    if (met_ra !== null && met_ra !== undefined) metricas.revision_administrativa = met_ra;
+    if (met_aa !== null && met_aa !== undefined) metricas.advertencias_aceptadas = met_aa;
+    return {
+        ...resto,
+        explicacion_json: exp_jp !== null && exp_jp !== undefined ? { jurado_propuesto: exp_jp } : {},
+        metricas_json: metricas,
+    };
 }
 
 function porId(filas) { return new Map((filas || []).map(f => [String(f.id), f])); }
@@ -138,9 +164,13 @@ async function cargarFuentes(rodeoIds) {
         return { detalles: [], propuestas: [], asignaciones: [], bitacora: [], auditoria: [], jurados: new Map(), categorias: new Map(), admins: new Map() };
     }
 
-    const [detalles, asignaciones, bitacora] = await Promise.all([
+    // Release 5 (rendimiento): 3 etapas en vez de 5. Los catálogos de nombres
+    // (personas y administradores: decenas o cientos de filas) se leen completos
+    // en paralelo con la etapa 2, y las propuestas junto con la auditoría.
+    // Los mapas de nombres se filtran a los MISMOS ids que antes → resultado idéntico.
+    const [detallesLeidos, asignaciones, bitacora, todosJurados, todosAdmins] = await Promise.all([
         traerPorLotes(ids, lote => supabase.from('propuestas_designacion_detalle')
-            .select('id, propuesta_id, rodeo_id, jurado_id_propuesto, jurado_id_seleccionado, estado_revision, origen_seleccion, explicacion_json, metricas_json, created_at, updated_at')
+            .select(SELECT_DETALLE)
             .in('rodeo_id', lote).order('id')),
         traerPorLotes(ids, lote => supabase.from('asignaciones')
             .select('id, rodeo_id, usuario_pagado_id, tipo_persona, estado, estado_designacion, publicado, publicado_en, publicado_por, propuesta_detalle_id, nombre_importado, categoria_aplicada, created_at, updated_at, created_by, aceptado_en, observacion_designacion')
@@ -148,26 +178,29 @@ async function cargarFuentes(rodeoIds) {
         traerPorLotes(ids, lote => supabase.from('bitacora_designaciones')
             .select('id, propuesta_detalle_id, asignacion_id, rodeo_id, usuario_pagado_id_anterior, nombre_anterior_snapshot, usuario_pagado_id_nuevo, nombre_nuevo_snapshot, tipo_movimiento, motivo_catalogo_id, motivo_detalle, actor_id, fecha_efectiva, created_at, operacion_id, catalogo_motivos_designacion(codigo, etiqueta)')
             .in('rodeo_id', lote).order('id')),
+        traerPaginado(() => supabase.from('usuarios_pagados').select('id, nombre_completo, categoria').order('id')),
+        traerPaginado(() => supabase.from('administradores').select('id, nombre_completo').order('id')),
     ]);
 
+    const detalles = detallesLeidos.map(reconstruirDetalle);
     const propuestaIds = [...new Set(detalles.map(d => d.propuesta_id))];
-    const propuestas = await traerPorLotes(propuestaIds, lote => supabase.from('propuestas_designacion')
-        .select('id, estado, creado_por, created_at, configuracion_version_id, motor_usado, fecha_corte_tecnica, resultado_cobertura_json, configuracion_designacion_versiones(numero_version)')
-        .in('id', lote).order('id'));
 
     const detalleIds = detalles.map(d => d.id);
     const asignacionIds = asignaciones.map(a => a.id);
-    const [audDetalle, audAsig, audPublic] = await Promise.all([
+    const [propuestas, audDetalle, audAsig, audPublic] = await Promise.all([
+        traerPorLotes(propuestaIds, lote => supabase.from('propuestas_designacion')
+            .select('id, estado, creado_por, created_at, configuracion_version_id, motor_usado, fecha_corte_tecnica, resultado_cobertura_json, configuracion_designacion_versiones(numero_version)')
+            .in('id', lote).order('id')),
         traerPorLotes(detalleIds, lote => supabase.from('auditoria')
             .select('id, tabla, registro_id, accion, datos_anteriores, datos_nuevos, actor_id, actor_tipo, descripcion, created_at')
-            .eq('tabla', 'propuestas_designacion_detalle').in('registro_id', lote).order('id')),
+            .eq('tabla', 'propuestas_designacion_detalle').in('registro_id', lote).order('id'), LOTE_AUDITORIA),
         traerPorLotes(asignacionIds, lote => supabase.from('auditoria')
             .select('id, tabla, registro_id, accion, datos_anteriores, datos_nuevos, actor_id, actor_tipo, descripcion, created_at')
-            .eq('tabla', 'asignaciones').in('registro_id', lote).order('id')),
+            .eq('tabla', 'asignaciones').in('registro_id', lote).order('id'), LOTE_AUDITORIA),
         // La publicación se audita con registro_id = rodeo.
         traerPorLotes(ids, lote => supabase.from('auditoria')
             .select('id, tabla, registro_id, accion, datos_anteriores, datos_nuevos, actor_id, actor_tipo, descripcion, created_at')
-            .eq('tabla', 'asignaciones').eq('accion', 'publicar_designaciones').in('registro_id', lote).order('id')),
+            .eq('tabla', 'asignaciones').eq('accion', 'publicar_designaciones').in('registro_id', lote).order('id'), LOTE_AUDITORIA),
     ]);
     const auditoria = [...audDetalle, ...audAsig, ...audPublic];
 
@@ -187,10 +220,8 @@ async function cargarFuentes(rodeoIds) {
     auditoria.forEach(a => { if (a.actor_tipo === 'administrador') adminIds.add(a.actor_id); });
     detalles.forEach(d => adminIds.add(d.metricas_json?.revision_administrativa?.actor_id));
 
-    const [jurados, admins] = await Promise.all([
-        traerPorLotes([...juradoIds], lote => supabase.from('usuarios_pagados').select('id, nombre_completo, categoria').in('id', lote).order('id')),
-        traerPorLotes([...adminIds], lote => supabase.from('administradores').select('id, nombre_completo').in('id', lote).order('id')),
-    ]);
+    const jurados = todosJurados.filter(j => juradoIds.has(String(j.id)) || juradoIds.has(j.id));
+    const admins = todosAdmins.filter(a => adminIds.has(String(a.id)) || adminIds.has(a.id));
 
     return {
         detalles, propuestas, asignaciones, bitacora, auditoria,

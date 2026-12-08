@@ -235,7 +235,11 @@ describe('REGLA OBLIGATORIA: si una consulta necesaria falla, NO se genera ning�
         const objetivo = ['rodeos'].includes(tabla) ? 2 : 3;        // un lote/página INTERMEDIO, no el primero
         mockEstado.cliente = crearPostgrestLimitado(DATOS, { fallarEn: (t) => t === tabla && ++vistas === objetivo });
         const res = await llamar(ep, Q);
-        expect(vistas).toBe(objetivo);                               // el fallo se inyectó de verdad en un lote/página intermedio
+        // El fallo se inyectó de verdad en un lote/página intermedio. Release 5: con lotes en
+        // paralelo, los lotes ya iniciados terminan aunque otro haya fallado (no se puede cancelar
+        // una petición HTTP en curso) — por eso "al menos"; el resultado exigido no cambia: 500 y
+        // NINGÚN archivo, con el motivo.
+        expect(vistas).toBeGreaterThanOrEqual(objetivo);
         expect(res.statusCode).toBe(500);
         expect(res.buffer().length).toBe(0);
         expect(res.cuerpo.error).toMatch(new RegExp(`^No se pudo generar ${nom}: ${tabla}.*fetch failed\\. No se generó ningún archivo`));

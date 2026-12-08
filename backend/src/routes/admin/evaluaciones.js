@@ -8,6 +8,8 @@ const { resumenComisionPorEvaluacion, filtroEvaluacionesPorComision } = require(
 const { normalizarCasosWhatsapp, normalizarDesgloseWhatsapp, validarSumaDesglose } = require('../../services/casosWhatsapp');
 const { cargarConfiguracion, crearEvaluacion } = require('../../services/evaluacionCreacion');
 const { seleccionarPorLotes, seleccionarPaginado } = require('../../services/consultaPorLotes');
+// Release 5 (rendimiento): lotes en paralelo (resultado en el mismo orden; mismas garantías).
+const CONCURRENCIA_LOTES = 4;
 
 // ─── Listado de Análisis de Casos (pantalla y exportación) ────────────────
 // Una sola función para ambos: la exportación Excel respeta EXACTAMENTE los
@@ -44,7 +46,7 @@ async function listarEvaluaciones(q, { paginar = true } = {}) {
     };
     const leerLotes = async (prefijo, construirConsulta, columna, ids) => {
         if (ids.length === 0) return [];
-        try { return await seleccionarPorLotes({ construirConsulta, columna, ids, ordenarPor: 'id' }); }
+        try { return await seleccionarPorLotes({ concurrencia: CONCURRENCIA_LOTES, construirConsulta, columna, ids, ordenarPor: 'id' }); }
         catch (e) { throw new Error(prefijo + ': ' + e.message); }
     };
 

@@ -17,6 +17,8 @@
 // ═════════════════════════════════════════════════════════════════════════
 const supabase = require('../config/supabase');
 const { seleccionarPorLotes, seleccionarPaginado } = require('./consultaPorLotes');
+// Release 5 (rendimiento): lotes en paralelo (resultado en el mismo orden; mismas garantías).
+const CONCURRENCIA_LOTES = 4;
 
 async function conPrefijo(prefijo, promesa) {
     try { return await promesa; } catch (e) { throw new Error(prefijo + ': ' + e.message); }
@@ -42,7 +44,7 @@ async function leerRodeosDelFiltro({ temporada, asociacion }) {
 // Asignaciones de jurado vigentes de esos rodeos — mismo criterio que antes
 // (activa, no rechazada, función ejercida = jurado).
 async function leerAsignacionesJurado(rodeoIds) {
-    return conPrefijo('asignaciones', seleccionarPorLotes({
+    return conPrefijo('asignaciones', seleccionarPorLotes({ concurrencia: CONCURRENCIA_LOTES,
         construirConsulta: (opc) => supabase.from('asignaciones')
             .select('id, rodeo_id, usuario_pagado_id, categoria_aplicada', opc)
             .eq('estado', 'activo')
@@ -63,7 +65,7 @@ async function cargarDatosExportEvaluaciones({ temporada, asociacion, estado }) 
     rodeos.forEach(r => { rodeoMap[r.id] = r; });
     const rodeoIds = rodeos.map(r => r.id);
 
-    const evaluaciones = await conPrefijo('evaluaciones', seleccionarPorLotes({
+    const evaluaciones = await conPrefijo('evaluaciones', seleccionarPorLotes({ concurrencia: CONCURRENCIA_LOTES,
         construirConsulta: (opc) => {
             let q = supabase.from('evaluaciones')
                 .select('id, rodeo_id, estado, nota_final, puntaje_final, created_at, fecha_decision_jefe', opc)
@@ -78,7 +80,7 @@ async function cargarDatosExportEvaluaciones({ temporada, asociacion, estado }) 
     evaluaciones.sort((a, b) => String(b.created_at || '').localeCompare(String(a.created_at || '')) || String(b.id).localeCompare(String(a.id)));
 
     const [casos, asigs] = await Promise.all([
-        conPrefijo('evaluacion_casos', seleccionarPorLotes({
+        conPrefijo('evaluacion_casos', seleccionarPorLotes({ concurrencia: CONCURRENCIA_LOTES,
             construirConsulta: (opc) => supabase.from('evaluacion_casos')
                 .select('id, evaluacion_id, resolucion_final, decision_analista, estado', opc),
             columna: 'evaluacion_id', ids: evaluaciones.map(e => e.id), ordenarPor: 'id'
@@ -113,16 +115,16 @@ async function cargarDatosExportJurados({ temporada, asociacion }) {
     const usuarioIds = [...new Set(conUsuario.map(a => a.usuario_pagado_id))];
 
     const [usuarios, notas, respuestas] = await Promise.all([
-        conPrefijo('usuarios_pagados', seleccionarPorLotes({
+        conPrefijo('usuarios_pagados', seleccionarPorLotes({ concurrencia: CONCURRENCIA_LOTES,
             construirConsulta: (opc) => supabase.from('usuarios_pagados').select('id, nombre_completo, rut, categoria', opc),
             columna: 'id', ids: usuarioIds, ordenarPor: 'id'
         })),
-        conPrefijo('notas_rodeo', seleccionarPorLotes({
+        conPrefijo('notas_rodeo', seleccionarPorLotes({ concurrencia: CONCURRENCIA_LOTES,
             construirConsulta: (opc) => supabase.from('notas_rodeo')
                 .select('id, asignacion_id, nota, puntaje_evaluacion, calificacion_cualitativa, fuente', opc),
             columna: 'asignacion_id', ids: asigIds, ordenarPor: 'id'
         })),
-        conPrefijo('evaluacion_respuestas_jurado', seleccionarPorLotes({
+        conPrefijo('evaluacion_respuestas_jurado', seleccionarPorLotes({ concurrencia: CONCURRENCIA_LOTES,
             construirConsulta: (opc) => supabase.from('evaluacion_respuestas_jurado').select('id, asignacion_id, decision', opc),
             columna: 'asignacion_id', ids: asigIds, ordenarPor: 'id'
         }))

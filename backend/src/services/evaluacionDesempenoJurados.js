@@ -59,6 +59,8 @@
 // ═════════════════════════════════════════════════════════════════════════
 const supabase = require('../config/supabase');
 const { seleccionarPorLotes, seleccionarPaginado } = require('./consultaPorLotes');
+// Release 5 (rendimiento): lotes en paralelo (resultado en el mismo orden; mismas garantías).
+const CONCURRENCIA_LOTES = 4;
 
 // Conserva el prefijo funcional de cada consulta en el mensaje de error
 // (mismo formato que antes: "evaluaciones: <detalle>").
@@ -123,7 +125,7 @@ async function obtenerDatosBase({ desde, hasta }) {
     const faltantes = [...new Set(todasAsigs.map(a => a.usuario_pagado_id).filter(id => !idsJurados.has(id)))];
     const exJurados = [];
     if (faltantes.length > 0) {
-        const otros = await conPrefijo('usuarios_pagados (ex jurados)', seleccionarPorLotes({
+        const otros = await conPrefijo('usuarios_pagados (ex jurados)', seleccionarPorLotes({ concurrencia: CONCURRENCIA_LOTES,
             construirConsulta: (opc) => supabase
                 .from('usuarios_pagados')
                 .select('id, nombre_completo, categoria, tipo_persona', opc)
@@ -148,7 +150,7 @@ async function obtenerDatosBase({ desde, hasta }) {
     // índices UNIQUE; rodeo_notas_secundarias.rodeo_id: 1 fila por rodeo):
     // el orden de lectura nunca cambia qué fila queda en cada mapa.
     const evalMap = {};
-    const evaluaciones = await conPrefijo('evaluaciones', seleccionarPorLotes({
+    const evaluaciones = await conPrefijo('evaluaciones', seleccionarPorLotes({ concurrencia: CONCURRENCIA_LOTES,
         construirConsulta: (opc) => supabase
             .from('evaluaciones')
             .select('rodeo_id, resultados_alterados, casos_whatsapp, casos_whatsapp_bien_jurado, casos_whatsapp_mal_jurado', opc)
@@ -160,7 +162,7 @@ async function obtenerDatosBase({ desde, hasta }) {
 
     // rodeo_notas_secundarias (Nota Delegado) — por rodeo.
     const notaDelegadoMap = {};
-    const notasSec = await conPrefijo('rodeo_notas_secundarias', seleccionarPorLotes({
+    const notasSec = await conPrefijo('rodeo_notas_secundarias', seleccionarPorLotes({ concurrencia: CONCURRENCIA_LOTES,
         construirConsulta: (opc) => supabase
             .from('rodeo_notas_secundarias')
             .select('rodeo_id, nota_delegado', opc),
@@ -172,7 +174,7 @@ async function obtenerDatosBase({ desde, hasta }) {
 
     // comision_evaluaciones_jurado (Nota Comisión, grano por jurado vía asignacion_id).
     const notaComisionMap = {};
-    const comision = await conPrefijo('comision_evaluaciones_jurado', seleccionarPorLotes({
+    const comision = await conPrefijo('comision_evaluaciones_jurado', seleccionarPorLotes({ concurrencia: CONCURRENCIA_LOTES,
         construirConsulta: (opc) => supabase
             .from('comision_evaluaciones_jurado')
             .select('asignacion_id, nota_individual_calculada', opc)
@@ -183,7 +185,7 @@ async function obtenerDatosBase({ desde, hasta }) {
 
     // notas_rodeo (Nota Área Deportiva, grano por jurado vía asignacion_id, solo evaluación técnica real).
     const notaADMap = {};
-    const notasAD = await conPrefijo('notas_rodeo', seleccionarPorLotes({
+    const notasAD = await conPrefijo('notas_rodeo', seleccionarPorLotes({ concurrencia: CONCURRENCIA_LOTES,
         construirConsulta: (opc) => supabase
             .from('notas_rodeo')
             .select('asignacion_id, nota', opc)
@@ -340,7 +342,7 @@ function calcularBenchmarksCategoria(filas) {
 async function obtenerManual({ desde, hasta }, usuarioIds) {
     const map = {};
     if (!usuarioIds.length) return map;
-    const data = await conPrefijo('evaluacion_desempeno_manual', seleccionarPorLotes({
+    const data = await conPrefijo('evaluacion_desempeno_manual', seleccionarPorLotes({ concurrencia: CONCURRENCIA_LOTES,
         construirConsulta: (opc) => supabase
             .from('evaluacion_desempeno_manual')
             .select('usuario_pagado_id, mal_jurado, analisis_tecnico, actualizado_en, actualizado_por', opc)

@@ -37,6 +37,8 @@ const supabase = require('../config/supabase');
 // la misma nota en evaluacionDesempenoJurados.js. Mismas consultas, filtros
 // y columnas que antes; todo o nada (nunca resultados parciales).
 const { seleccionarPorLotes, seleccionarPaginado } = require('./consultaPorLotes');
+// Release 5 (rendimiento): lotes en paralelo (resultado en el mismo orden; mismas garantías).
+const CONCURRENCIA_LOTES = 4;
 
 async function conPrefijo(prefijo, promesa) {
     try { return await promesa; } catch (e) { throw new Error(prefijo + ': ' + e.message); }
@@ -98,7 +100,7 @@ async function obtenerDatosBase({ inicio, fin, tipo, incluirRut }) {
     const faltantes = [...new Set(todasAsigs.map(a => a.usuario_pagado_id).filter(id => id && !idsCargados.has(id)))];
     let otrosUsuarios = [];
     if (tipo && faltantes.length > 0) {
-        const otros = await conPrefijo('usuarios_pagados (cambio de función)', seleccionarPorLotes({
+        const otros = await conPrefijo('usuarios_pagados (cambio de función)', seleccionarPorLotes({ concurrencia: CONCURRENCIA_LOTES,
             construirConsulta: (opc) => supabase.from('usuarios_pagados').select(camposUsuario, opc).eq('activo', true),
             columna: 'id', ids: faltantes, ordenarPor: 'id'
         }));
@@ -109,7 +111,7 @@ async function obtenerDatosBase({ inicio, fin, tipo, incluirRut }) {
     // cambia qué nota queda en el mapa.
     const asigIds = todasAsigs.map(a => a.id);
     const notasCasosMap = {};
-    const notas = await conPrefijo('notas_rodeo', seleccionarPorLotes({
+    const notas = await conPrefijo('notas_rodeo', seleccionarPorLotes({ concurrencia: CONCURRENCIA_LOTES,
         construirConsulta: (opc) => supabase
             .from('notas_rodeo')
             .select('asignacion_id, nota', opc),
@@ -121,7 +123,7 @@ async function obtenerDatosBase({ inicio, fin, tipo, incluirRut }) {
     // por clave (no JOIN relacional): imposible que duplique asignaciones.
     const rodeoIds = [...new Set(todasAsigs.map(a => a.rodeos?.id).filter(Boolean))];
     const notasSecMap = {};
-    const notasSec = await conPrefijo('rodeo_notas_secundarias', seleccionarPorLotes({
+    const notasSec = await conPrefijo('rodeo_notas_secundarias', seleccionarPorLotes({ concurrencia: CONCURRENCIA_LOTES,
         construirConsulta: (opc) => supabase
             .from('rodeo_notas_secundarias')
             .select('rodeo_id, nota_comision, nota_delegado', opc),

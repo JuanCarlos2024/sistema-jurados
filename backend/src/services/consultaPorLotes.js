@@ -15,7 +15,9 @@
 //     el orden de primera aparición).
 //   · Lista vacía → [] sin ninguna consulta.
 //   · Lotes de como máximo `tamanoLote` IDs (150 por defecto: ~5,6 KB de
-//     URL, lejos del límite), consultados en SECUENCIA (sin paralelismo).
+//     URL, lejos del límite), consultados en SECUENCIA por defecto; con
+//     `concurrencia` > 1 (Release 5) varios lotes en paralelo, acotados
+//     además por el tope global del proceso (ver mapConcurrente).
 //   · Paginación dentro de cada lote: dividir IDs no garantiza recuperar
 //     todas las filas (una relación 1→N puede devolver más filas que IDs, y
 //     PostgREST corta en `max_rows`). Cada lote se pide por páginas de
@@ -54,6 +56,62 @@ function dividirEnLotes(ids, tamanoLote = TAMANO_LOTE_IDS) {
     return lotes;
 }
 
+// ─── Tope GLOBAL de tareas paralelas (todo el proceso) ────────────────────
+// Los límites de cada llamada (4 lotes, 12 personas…) son POR PETICIÓN: con
+// varios usuarios a la vez la concurrencia se suma (20 peticiones × 25 =
+// 500 consultas en curso contra la API). Este cupo, compartido por todas las
+// peticiones del proceso, acota ese total. Cola FIFO: nadie queda postergado.
+//   · Solo aplica a lecturas EN PARALELO (limite > 1); las secuenciales
+//     funcionan exactamente igual que antes y nunca esperan cupo.
+//   · Sin bloqueos mutuos: una tarea que ya tiene cupo y vuelve a usar
+//     mapConcurrente (paralelismo anidado) NO pide otro cupo (AsyncLocalStorage).
+//   · El cupo se libera siempre (finally), también ante errores.
+const { AsyncLocalStorage } = require('async_hooks');
+const LIMITE_GLOBAL_PARALELO = Math.max(1, parseInt(process.env.LIMITE_GLOBAL_CONSULTAS_PARALELAS, 10) || 24);
+const conCupo = new AsyncLocalStorage();
+const cupo = { libres: LIMITE_GLOBAL_PARALELO, cola: [], maxEnUso: 0 };
+function adquirirCupo() {
+    if (cupo.libres > 0) {
+        cupo.libres--;
+        cupo.maxEnUso = Math.max(cupo.maxEnUso, LIMITE_GLOBAL_PARALELO - cupo.libres);
+        return Promise.resolve();
+    }
+    return new Promise((r) => cupo.cola.push(r));     // el cupo se traspasa al liberar
+}
+function liberarCupo() {
+    const siguiente = cupo.cola.shift();
+    if (siguiente) siguiente(); else cupo.libres++;
+}
+function estadoCupoGlobal() {
+    return { limite: LIMITE_GLOBAL_PARALELO, enUso: LIMITE_GLOBAL_PARALELO - cupo.libres, enCola: cupo.cola.length, maxEnUso: cupo.maxEnUso };
+}
+function reiniciarMaxCupoGlobal() { cupo.maxEnUso = LIMITE_GLOBAL_PARALELO - cupo.libres; }
+
+// Release 5 (rendimiento): ejecuta fn sobre items con a lo más `limite`
+// promesas en curso y devuelve los resultados EN EL MISMO ORDEN de items.
+// Ante el primer error deja de iniciar trabajo nuevo y lo propaga (todo o nada);
+// las tareas que ya estaban en curso terminan (no quedan consultas sueltas)
+// y sus resultados se descartan.
+async function mapConcurrente(items, limite, fn) {
+    const n = Math.max(1, Math.min(Number.isInteger(limite) ? limite : 1, items.length || 1));
+    const usarCupo = n > 1 && !conCupo.getStore();
+    const ejecutar = usarCupo
+        ? async (item, i) => { await adquirirCupo(); try { return await conCupo.run(true, () => fn(item, i)); } finally { liberarCupo(); } }
+        : fn;
+    const resultados = new Array(items.length);
+    let siguiente = 0, fallo = null;
+    async function trabajador() {
+        while (fallo === null && siguiente < items.length) {
+            const i = siguiente++;
+            try { resultados[i] = await ejecutar(items[i], i); }
+            catch (e) { if (fallo === null) fallo = e; }
+        }
+    }
+    await Promise.all(Array.from({ length: n }, trabajador));
+    if (fallo !== null) throw fallo;
+    return resultados;
+}
+
 class ErrorConsultaPorLotes extends Error {
     constructor(mensaje, { lote, totalLotes, offset }) {
         super(mensaje);
@@ -74,9 +132,12 @@ class ErrorConsultaPorLotes extends Error {
 // @param opciones.ordenarPor         columna única para paginación determinista (opcional).
 // @returns Promise<Array> todas las filas de todos los lotes.
 // @throws  ErrorConsultaPorLotes con el mensaje original de Supabase.
+// @param opciones.concurrencia       lotes consultados en paralelo (Release 5;
+//        por defecto 1 = en secuencia, comportamiento anterior). El resultado
+//        se arma SIEMPRE en el orden de los lotes, sea cual sea la concurrencia.
 async function seleccionarPorLotes({
     construirConsulta, columna, ids, ordenarPor = null,
-    tamanoLote = TAMANO_LOTE_IDS, tamanoPagina = TAMANO_PAGINA
+    tamanoLote = TAMANO_LOTE_IDS, tamanoPagina = TAMANO_PAGINA, concurrencia = 1
 }) {
     if (typeof construirConsulta !== 'function') throw new Error('construirConsulta debe ser una función');
     if (!columna) throw new Error('columna es requerida');
@@ -86,12 +147,12 @@ async function seleccionarPorLotes({
     if (unicos.length === 0) return [];
 
     const lotes = dividirEnLotes(unicos, tamanoLote);
-    const filas = [];
     // Release 4: con columna de orden única, una fila repetida entre páginas
     // (datos modificados durante la lectura) se informa como error — mismo
     // criterio que seleccionarPaginado; antes se devolvía duplicada.
     const claves = ordenarPor ? new Set() : null;
-    for (let i = 0; i < lotes.length; i++) {
+    const porLote = await mapConcurrente(lotes, concurrencia, async (_lote, i) => {
+        const filas = [];
         let offset = 0;
         let totalEsperado = null;
         let recuperadas = 0;
@@ -131,8 +192,9 @@ async function seleccionarPorLotes({
                 { lote: i + 1, totalLotes: lotes.length, offset }
             );
         }
-    }
-    return filas;
+        return filas;
+    });
+    return porLote.flat();
 }
 
 // ─── seleccionarPaginado — consulta SIN `.in()` cuyo volumen crece con el
@@ -242,6 +304,7 @@ async function seleccionarPorCursor({ construirConsulta, columna = 'id', tamanoP
 }
 
 module.exports = {
+    mapConcurrente, estadoCupoGlobal, reiniciarMaxCupoGlobal, LIMITE_GLOBAL_PARALELO,
     seleccionarPorLotes, seleccionarPaginado, seleccionarPorCursor, normalizarIds, dividirEnLotes, ErrorConsultaPorLotes,
     TAMANO_LOTE_IDS, TAMANO_PAGINA
 };

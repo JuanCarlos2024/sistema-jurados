@@ -1,7 +1,7 @@
 const ExcelJS = require('exceljs');
 const supabase = require('../config/supabase');
 const { calcularResumenMensual, obtenerRetencion } = require('./calculo');
-const { seleccionarPaginado, seleccionarPorLotes } = require('./consultaPorLotes');
+const { seleccionarPaginado, seleccionarPorLotes, mapConcurrente } = require('./consultaPorLotes');
 const {
     leerRodeosFiltrados, cargarStatsAsignacionesPorRodeo, cargarIndicadoresAdjuntosPorRodeo, cargarNotasPorRodeo,
     cargarEstadoCartillaDelegadoUnificadoPorRodeo, cargarEstadoCartillaJuradoUnificadoPorRodeo, cargarNotaAreaDeportivaPorRodeo
@@ -145,8 +145,14 @@ async function exportarResumenMensual(año, mes, res) {
     const porcentaje = await obtenerRetencion();
     let rowNum = 2;
 
-    for (const usuario of (usuarios || [])) {
-        const resumen = await calcularResumenMensual(usuario.id, año, mes);
+    // Release 5 (rendimiento): antes, una persona tras otra (3 consultas en
+    // secuencia por persona: ~30 s por mes). Ahora hasta 12 personas en
+    // paralelo con la MISMA función oficial (calcularResumenMensual, sin
+    // cambios) y las filas en el MISMO orden de personas que antes.
+    const resumenes = await mapConcurrente(usuarios || [], 12, (u) => calcularResumenMensual(u.id, año, mes));
+    for (let iu = 0; iu < (usuarios || []).length; iu++) {
+        const usuario = usuarios[iu];
+        const resumen = resumenes[iu];
         if (!resumen.asignaciones || resumen.asignaciones.length === 0) continue;
 
         for (const a of resumen.asignaciones) {

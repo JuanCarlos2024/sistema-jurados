@@ -20,6 +20,8 @@
 const supabase = require('../config/supabase');
 const { resolverFiltroTemporadaRodeos } = require('./temporadas');
 const { seleccionarPorLotes, seleccionarPaginado } = require('./consultaPorLotes');
+// Release 5 (rendimiento): lotes en paralelo (resultado en el mismo orden; mismas garantías).
+const CONCURRENCIA_LOTES = 4;
 
 // ─── Hotfix 2026-12-07 (Panel de pendientes en 0) ─────────────────────────
 // calcularPendientesPorRodeo() y sus cargadores pedían `.in('id'|'rodeo_id',
@@ -34,7 +36,7 @@ const { seleccionarPorLotes, seleccionarPaginado } = require('./consultaPorLotes
 // Mismas consultas, filtros y reglas de "pendiente" que antes.
 async function leerFilas(prefijo, construirConsulta, columna, ids) {
     try {
-        if (Array.isArray(ids)) return await seleccionarPorLotes({ construirConsulta, columna, ids, ordenarPor: 'id' });
+        if (Array.isArray(ids)) return await seleccionarPorLotes({ concurrencia: CONCURRENCIA_LOTES, construirConsulta, columna, ids, ordenarPor: 'id' });
         return await seleccionarPaginado({ construirConsulta, ordenarPor: 'id' });
     } catch (e) {
         throw new Error(`${prefijo}: ${e.message}`);
