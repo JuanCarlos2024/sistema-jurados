@@ -80,12 +80,14 @@ async function intentarAutoPublicar(evaluacion_id, actor_id, actor_nombre, ip) {
     if (!ciclos.every(c => c.estado === 'cerrado')) return null;
 
     // 3. No debe haber casos pendientes de resolución
-    const { count: pendientes } = await supabase
+    const { count: pendientes, error: errPendientes } = await supabase
         .from('evaluacion_casos')
         .select('id', { count: 'exact', head: true })
         .eq('evaluacion_id', evaluacion_id)
         .in('estado', ['pendiente_analista', 'derivado_comision']);
 
+    // P1 (2026-12-08): ante la duda, nunca se publica.
+    if (errPendientes) { console.error(`[AUTO-PUBLICAR] No se pudo contar casos pendientes evaluacion_id=${evaluacion_id}:`, errPendientes.message); return null; }
     if (pendientes && pendientes > 0) return null;
 
     const now = new Date().toISOString();
@@ -159,12 +161,15 @@ async function continuarTrasDecisionComision({ evaluacion_id, ciclo_id = null, a
     let ciclo_cerrado = false;
 
     if (ciclo_id) {
-        const { data: noResueltos } = await supabase
+        const { data: noResueltos, error: errNoResueltos } = await supabase
             .from('evaluacion_casos')
             .select('id')
             .eq('ciclo_id', ciclo_id)
             .neq('estado', 'resuelto');
-        if (!noResueltos || noResueltos.length === 0) {
+        // P1 (2026-12-08): un error de lectura nunca se interpreta como "no quedan
+        // casos": el ciclo queda abierto (se cerrará en la próxima acción).
+        if (errNoResueltos) console.error('[decisión Comisión] no se pudo verificar el ciclo; queda abierto:', errNoResueltos.message);
+        if (!errNoResueltos && (!noResueltos || noResueltos.length === 0)) {
             await supabase.from('evaluacion_ciclos')
                 .update({ estado: 'cerrado', fecha_cierre: now, updated_at: now })
                 .eq('id', ciclo_id)

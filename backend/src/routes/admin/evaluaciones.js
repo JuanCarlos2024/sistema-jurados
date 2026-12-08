@@ -621,13 +621,16 @@ async function _sincronizarCasosAntesDePublicar(evalId, now) {
 
     // Cerrar ciclos donde ya no queden casos sin resolver
     for (const cicloId of ciclosAfectados) {
-        const { data: noResueltos } = await supabase
+        const { data: noResueltos, error: errNoResueltos } = await supabase
             .from('evaluacion_casos')
             .select('id')
             .eq('ciclo_id', cicloId)
             .neq('estado', 'resuelto');
+        // P1 (2026-12-08): un error de lectura nunca se interpreta como "no quedan
+        // casos": el ciclo queda abierto (se cerrará en la próxima acción).
+        if (errNoResueltos) console.error('[sincronizar casos] no se pudo verificar el ciclo; queda abierto:', errNoResueltos.message);
 
-        if (!noResueltos || noResueltos.length === 0) {
+        if (!errNoResueltos && (!noResueltos || noResueltos.length === 0)) {
             await supabase.from('evaluacion_ciclos')
                 .update({ estado: 'cerrado', fecha_cierre: now, updated_at: now })
                 .eq('id', cicloId)
@@ -1012,43 +1015,61 @@ router.delete('/:id/definitivo', soloRolEvaluacion(), async (req, res) => {
     if (!ev) return res.status(404).json({ error: 'Evaluación no encontrada' });
 
     // Obtener ciclos y casos para cascade
-    const { data: ciclos } = await supabase
+    const { data: ciclos, error: errCiclosDel } = await supabase
         .from('evaluacion_ciclos')
         .select('id')
         .eq('evaluacion_id', req.params.id);
+    // P1 (2026-12-08): sin la lista completa no se borra nada (antes: borrado parcial).
+    if (errCiclosDel) { console.error('[eliminar evaluación] ciclos:', errCiclosDel.message); return res.status(500).json({ error: 'No se pudieron leer los ciclos de la evaluación. No se eliminó nada; intente nuevamente.' }); }
     const cicloIds = (ciclos || []).map(c => c.id);
 
     let casoIds = [];
     if (cicloIds.length > 0) {
-        const { data: casos } = await supabase
+        const { data: casos, error: errCasosDel } = await supabase
             .from('evaluacion_casos')
             .select('id')
             .in('ciclo_id', cicloIds);
+        if (errCasosDel) { console.error('[eliminar evaluación] casos:', errCasosDel.message); return res.status(500).json({ error: 'No se pudieron leer los casos de la evaluación. No se eliminó nada; intente nuevamente.' }); }
         casoIds = (casos || []).map(c => c.id);
     }
 
+    // P0 (2026-12-08, reclasificado desde P1): cada borrado se verifica. Antes,
+    // si un paso fallaba, los siguientes seguían (la auditoría y los comentarios
+    // se borraban aunque la evaluación no pudiera eliminarse). Ahora se detiene
+    // en el paso fallido; no hay transacción única, pero la operación es
+    // repetible: al reintentar se leen y eliminan los registros que quedan.
+    const pasoFallido = (paso, err) => {
+        console.error('[eliminar evaluación] ' + paso + ':', err.message);
+        return res.status(500).json({ error: 'No se pudo completar la eliminación (' + paso + '). La evaluación NO fue eliminada; algunos registros asociados pueden haberse eliminado. Reintente: la operación es repetible.' });
+    };
+
     // 1. Respuestas de jurado
     if (casoIds.length > 0) {
-        await supabase.from('evaluacion_respuestas_jurado').delete().in('caso_id', casoIds);
+        const { error: e1 } = await supabase.from('evaluacion_respuestas_jurado').delete().in('caso_id', casoIds);
+        if (e1) return pasoFallido('respuestas de jurados', e1);
     }
 
     // 2. Auditoría y comentarios ANTES de casos/ciclos (tienen FK a ambos)
-    await supabase.from('evaluacion_auditoria').delete().eq('evaluacion_id', req.params.id);
-    await supabase.from('evaluacion_comentarios_finales').delete().eq('evaluacion_id', req.params.id);
+    const { error: e2 } = await supabase.from('evaluacion_auditoria').delete().eq('evaluacion_id', req.params.id);
+    if (e2) return pasoFallido('auditoría', e2);
+    const { error: e3 } = await supabase.from('evaluacion_comentarios_finales').delete().eq('evaluacion_id', req.params.id);
+    if (e3) return pasoFallido('comentarios finales', e3);
 
     // 3. Casos
     if (casoIds.length > 0) {
-        await supabase.from('evaluacion_casos').delete().in('id', casoIds);
+        const { error: e4 } = await supabase.from('evaluacion_casos').delete().in('id', casoIds);
+        if (e4) return pasoFallido('casos', e4);
     }
 
     // 4. Ciclos
     if (cicloIds.length > 0) {
-        await supabase.from('evaluacion_ciclos').delete().in('id', cicloIds);
+        const { error: e5 } = await supabase.from('evaluacion_ciclos').delete().in('id', cicloIds);
+        if (e5) return pasoFallido('ciclos', e5);
     }
 
     // 5. Evaluación
     const { error } = await supabase.from('evaluaciones').delete().eq('id', req.params.id);
-    if (error) return res.status(500).json({ error: error.message });
+    if (error) return pasoFallido('evaluación', error);
 
     res.json({ mensaje: 'Evaluación eliminada definitivamente' });
 });

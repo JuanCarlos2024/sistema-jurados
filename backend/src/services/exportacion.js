@@ -225,20 +225,23 @@ async function exportarBonos(estado, res) {
         cell.alignment = HEADER_STYLE.alignment;
     });
 
-    let query = supabase
-        .from('bonos_solicitados')
-        .select(`
+    const construirBonos = (opc) => {
+        let q = supabase
+            .from('bonos_solicitados')
+            .select(`
             *,
             usuarios_pagados(nombre_completo, tipo_persona),
             asignaciones(rodeo_id, rodeos(club, fecha))
-        `)
-        .order('created_at', { ascending: false });
+        `, opc);
+        if (estado && estado !== 'todos') q = q.eq('estado', estado);
+        return q;
+    };
 
-    if (estado && estado !== 'todos') {
-        query = query.eq('estado', estado);
-    }
-
-    const { data: bonos } = await query;
+    // P1 (2026-12-08): antes, un error producía un Excel vacío y sobre 1.000
+    // filas se truncaba (sin paginar). Lectura completa por id y orden visible
+    // en memoria (más reciente primero, id como desempate). Error → 500.
+    const bonos = (await seleccionarPaginado({ construirConsulta: (opc) => construirBonos(opc), ordenarPor: 'id' }))
+        .sort((a, b) => String(b.created_at).localeCompare(String(a.created_at)) || String(a.id).localeCompare(String(b.id)));
 
     let rowNum = 2;
     for (const b of (bonos || [])) {
@@ -290,11 +293,11 @@ async function exportarPendientes(res) {
         cell.alignment = HEADER_STYLE.alignment;
     });
 
-    const { data: pendientes } = await supabase
-        .from('importaciones_pendientes')
-        .select('*, importaciones(nombre_archivo)')
-        .eq('estado', 'pendiente')
-        .order('created_at', { ascending: false });
+    // P1 (2026-12-08): completo (paginado) o error; nunca un Excel vacío por error.
+    const pendientes = (await seleccionarPaginado({
+        construirConsulta: (opc) => supabase.from('importaciones_pendientes').select('*, importaciones(nombre_archivo)', opc).eq('estado', 'pendiente'),
+        ordenarPor: 'id'
+    })).sort((a, b) => String(b.created_at).localeCompare(String(a.created_at)) || String(a.id).localeCompare(String(b.id)));
 
     let rowNum = 2;
     const PROBLEMAS = {

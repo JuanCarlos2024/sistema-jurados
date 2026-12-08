@@ -83,13 +83,16 @@ async function _marcarCasoResuelto(caso_id, resolucion_final, now) {
     }).eq('id', caso_id);
 
     // Auto-cerrar ciclo si todos los casos quedaron resueltos
-    const { data: noResueltos } = await supabase
+    const { data: noResueltos, error: errNoResueltos } = await supabase
         .from('evaluacion_casos')
         .select('id')
         .eq('ciclo_id', caso.ciclo_id)
         .neq('estado', 'resuelto');
+    // P1 (2026-12-08): un error de lectura nunca se interpreta como "no quedan
+    // casos": el ciclo queda abierto (se cerrará en la próxima acción).
+    if (errNoResueltos) console.error('[resolver caso] no se pudo verificar el ciclo; queda abierto:', errNoResueltos.message);
 
-    if (!noResueltos || noResueltos.length === 0) {
+    if (!errNoResueltos && (!noResueltos || noResueltos.length === 0)) {
         await supabase.from('evaluacion_ciclos')
             .update({ estado: 'cerrado', fecha_cierre: now, updated_at: now })
             .eq('id', caso.ciclo_id)
@@ -237,13 +240,15 @@ router.post('/:id/decision-comite', soloRolEvaluacion('comision_tecnica', 'jefe_
                 .single();
 
             if (ev && ev.estado === 'pendiente_comision') {
-                const { count: derivadoCount } = await supabase
+                const { count: derivadoCount, error: errDerivadoCount } = await supabase
                     .from('evaluacion_casos')
                     .select('id', { count: 'exact', head: true })
                     .eq('evaluacion_id', resultado.evaluacion_id)
                     .eq('estado', 'derivado_comision');
+                // P1 (2026-12-08): ante un error, la evaluación conserva su estado.
+                if (errDerivadoCount) console.error('[decisión comité] no se pudo contar derivados:', errDerivadoCount.message);
 
-                if (!derivadoCount || derivadoCount === 0) {
+                if (!errDerivadoCount && (!derivadoCount || derivadoCount === 0)) {
                     await supabase.from('evaluaciones')
                         .update({ estado: 'en_proceso', updated_at: now })
                         .eq('id', resultado.evaluacion_id);

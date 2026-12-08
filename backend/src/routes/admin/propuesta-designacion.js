@@ -2709,11 +2709,14 @@ async function procesarSeleccion(req, res, juradoId, confirmarAdvertencias, moti
         } catch (err) {
             return res.status(500).json({ error: 'No se pudo verificar si la fila de origen ya fue aplicada: ' + err.message });
         }
-        const { data: detalleAnterior } = await supabase
+        const { data: detalleAnterior, error: errDetalleAnterior } = await supabase
             .from('propuestas_designacion_detalle')
             .select('jurado_id_seleccionado, estado_revision, metricas_json')
             .eq('id', filaALiberar.detalle_id)
             .single();
+        // P1 (2026-12-08): antes, un error aquí sobrescribía metricas_json de la
+        // fila con {} (pérdida de evidencia). No se escribe sin haberla leído.
+        if (errDetalleAnterior) { console.error('[propuesta] leer fila a liberar:', errDetalleAnterior.message); return res.status(500).json({ error: 'No se pudo leer la fila de origen de la propuesta. No se realizó ningún cambio; intente nuevamente.' }); }
         const metricasAnteriorLimpias = { ...(detalleAnterior?.metricas_json || {}) };
         delete metricasAnteriorLimpias.advertencias_aceptadas;
         delete metricasAnteriorLimpias.revision_administrativa; // ya no hay una aprobación vigente en esa fila

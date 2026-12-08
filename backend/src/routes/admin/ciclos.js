@@ -66,11 +66,14 @@ router.post('/:id/abrir', soloNoComisionTecnica, async (req, res) => {
     }
 
     // Leer configuración para plazos
-    const { data: cfg } = await supabase
+    const { data: cfg, error: errCfg } = await supabase
         .from('evaluacion_configuracion')
         .select('usar_plazo_respuesta, ciclo1_dia_limite, ciclo1_hora_limite, ciclo2_dia_limite, ciclo2_hora_limite, usar_aceptacion_silencio')
         .eq('activo', true)
         .single();
+    // P1 (2026-12-08): un error técnico ya no abre el ciclo sin plazo ni
+    // aceptación por silencio. Sin configuración activa (PGRST116) = igual que antes.
+    if (errCfg && errCfg.code !== 'PGRST116') { console.error('[abrir ciclo] configuración:', errCfg.message); return res.status(500).json({ error: 'No se pudo leer la configuración de plazos. El ciclo no se abrió; intente nuevamente.' }); }
 
     const now = new Date().toISOString();
 
@@ -320,11 +323,14 @@ router.post('/:id/abrir-sin-casos', soloNoComisionTecnica, async (req, res) => {
 
     const now = new Date().toISOString();
 
-    const { data: cfg } = await supabase
+    const { data: cfg, error: errCfg } = await supabase
         .from('evaluacion_configuracion')
         .select('usar_plazo_respuesta, ciclo1_dia_limite, ciclo1_hora_limite, ciclo2_dia_limite, ciclo2_hora_limite, usar_aceptacion_silencio')
         .eq('activo', true)
         .single();
+    // P1 (2026-12-08): un error técnico ya no abre el ciclo sin plazo ni
+    // aceptación por silencio. Sin configuración activa (PGRST116) = igual que antes.
+    if (errCfg && errCfg.code !== 'PGRST116') { console.error('[abrir ciclo] configuración:', errCfg.message); return res.status(500).json({ error: 'No se pudo leer la configuración de plazos. El ciclo no se abrió; intente nuevamente.' }); }
 
     let fechaLimite = null;
     if (cfg?.usar_plazo_respuesta) {
@@ -538,22 +544,27 @@ async function cerrarCicloNormal(req, res) {
     // ── Modo descuento automático: resolver sin votación ─────────────────────
     if (modoFlujo === 'descuento_automatico') {
         // Bloquear si hay casos derivados a Comisión Técnica sin resolver
-        const { count: derivadosPendientes } = await supabase
+        const { count: derivadosPendientes, error: errDerivados } = await supabase
             .from('evaluacion_casos')
             .select('id', { count: 'exact', head: true })
             .eq('ciclo_id', req.params.id)
             .eq('estado', 'derivado_comision');
+        // P1 (2026-12-08): antes, un error aquí permitía cerrar el ciclo con
+        // situaciones derivadas a la Comisión pendientes.
+        if (errDerivados) { console.error('[cerrar ciclo] derivados a Comisión:', errDerivados.message); return res.status(500).json({ error: 'No se pudo verificar si hay situaciones derivadas a la Comisión Técnica. El ciclo no se cerró; intente nuevamente.' }); }
         if (derivadosPendientes > 0) {
             return res.status(409).json({
                 error: 'No se puede cerrar el ciclo porque existen situaciones derivadas a Comisión Técnica pendientes de resolución.'
             });
         }
 
-        const { data: casosVisiblesDA } = await supabase
+        const { data: casosVisiblesDA, error: errVisiblesDA } = await supabase
             .from('evaluacion_casos')
             .select('id, tipo_caso, descuento_puntos')
             .eq('ciclo_id', req.params.id)
             .eq('estado', 'visible_jurado');
+        // P1: antes, un error aquí cerraba el ciclo sin resolver sus casos.
+        if (errVisiblesDA) { console.error('[cerrar ciclo] casos visibles:', errVisiblesDA.message); return res.status(500).json({ error: 'No se pudieron leer los casos del ciclo. El ciclo no se cerró; intente nuevamente.' }); }
 
         for (const caso of (casosVisiblesDA || [])) {
             let resolucion_final;
@@ -642,17 +653,20 @@ async function cerrarCicloNormal(req, res) {
 
     // ── Modo apelación jurado (legacy) ─────────────────────────────────────────
     // Contar total de casos del ciclo
-    const { count: totalCasos } = await supabase
+    const { count: totalCasos, error: errTotalCasos } = await supabase
         .from('evaluacion_casos')
         .select('id', { count: 'exact', head: true })
         .eq('ciclo_id', req.params.id);
+    if (errTotalCasos) { console.error('[cerrar ciclo] total de casos:', errTotalCasos.message); return res.status(500).json({ error: 'No se pudieron leer los casos del ciclo. El ciclo no se cerró; intente nuevamente.' }); }
 
     // Obtener casos aún visible_jurado (incluye descuento_puntos para sin_respuesta)
-    const { data: casosVisibles } = await supabase
+    const { data: casosVisibles, error: errVisibles } = await supabase
         .from('evaluacion_casos')
         .select('id, tipo_caso, descuento_puntos')
         .eq('ciclo_id', req.params.id)
         .eq('estado', 'visible_jurado');
+    // P1: antes, un error aquí dejaba el ciclo "en revisión" con casos aún visibles.
+    if (errVisibles) { console.error('[cerrar ciclo] casos visibles:', errVisibles.message); return res.status(500).json({ error: 'No se pudieron leer los casos del ciclo. El ciclo no se cerró; intente nuevamente.' }); }
 
     if (casosVisibles && casosVisibles.length > 0) {
         // Jurados activos del rodeo
@@ -775,11 +789,14 @@ async function cerrarCicloNormal(req, res) {
     }
 
     // Cerrar directamente si no quedan casos en pendiente_analista
-    const { count: pendientesAnalista } = await supabase
+    const { count: pendientesAnalista, error: errPendAnalista } = await supabase
         .from('evaluacion_casos')
         .select('id', { count: 'exact', head: true })
         .eq('ciclo_id', req.params.id)
         .eq('estado', 'pendiente_analista');
+    // P1: el estado del ciclo depende de este conteo; ante un error no se decide.
+    // (Los casos ya actualizados quedan correctos; repetir el cierre lo completa.)
+    if (errPendAnalista) { console.error('[cerrar ciclo] pendientes de analista:', errPendAnalista.message); return res.status(500).json({ error: 'No se pudo verificar los casos pendientes del analista. El ciclo no se cerró; intente nuevamente.' }); }
 
     const estadoCiclo = (totalCasos === 0 || pendientesAnalista === 0) ? 'cerrado' : 'en_revision';
 

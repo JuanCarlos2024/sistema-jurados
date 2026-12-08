@@ -260,13 +260,16 @@ router.patch('/:id/anular', soloNoComisionTecnica, async (req, res) => {
     let ciclo_cerrado = false;
     let evaluacion_actualizada = null;
 
-    const { data: noResueltos } = await supabase
+    const { data: noResueltos, error: errNoResueltos } = await supabase
         .from('evaluacion_casos')
         .select('id')
         .eq('ciclo_id', caso.ciclo_id)
         .neq('estado', 'resuelto');
+    // P1 (2026-12-08): un error de lectura nunca se interpreta como "no quedan
+    // casos": el ciclo queda abierto (se cerrará en la próxima acción).
+    if (errNoResueltos) console.error('[anular caso] no se pudo verificar el ciclo; queda abierto:', errNoResueltos.message);
 
-    if (!noResueltos || noResueltos.length === 0) {
+    if (!errNoResueltos && (!noResueltos || noResueltos.length === 0)) {
         await supabase
             .from('evaluacion_ciclos')
             .update({ estado: 'cerrado', fecha_cierre: now, updated_at: now })
@@ -454,13 +457,16 @@ router.post('/:id/decision-analista', soloNoComisionTecnica, async (req, res) =>
         }
     } else {
         // Auto-cerrar ciclo si todos los casos están resueltos
-        const { data: noResueltos } = await supabase
+        const { data: noResueltos, error: errNoResueltos } = await supabase
             .from('evaluacion_casos')
             .select('id')
             .eq('ciclo_id', caso.ciclo_id)
             .neq('estado', 'resuelto');
+        // P1 (2026-12-08): un error de lectura nunca se interpreta como "no quedan
+        // casos": el ciclo queda abierto (se cerrará en la próxima acción).
+        if (errNoResueltos) console.error('[decisión analista] no se pudo verificar el ciclo; queda abierto:', errNoResueltos.message);
 
-        if (!noResueltos || noResueltos.length === 0) {
+        if (!errNoResueltos && (!noResueltos || noResueltos.length === 0)) {
             await supabase
                 .from('evaluacion_ciclos')
                 .update({ estado: 'cerrado', fecha_cierre: now, updated_at: now })
