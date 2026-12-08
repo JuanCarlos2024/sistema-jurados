@@ -46,7 +46,7 @@ async function upsertBonoDistanciaAdmin(asigId, usuarioPagadoId, km, ahora) {
     // Buscar bono activo (no rechazado, no desvinculado por un reemplazo de
     // jurado — Fase 1B: ese estado congela la fila del titular anterior,
     // nunca debe reabrirse ni reescribirse aquí) más reciente para esta asignación
-    const { data: bonosExist } = await supabase
+    const { data: bonosExist, error: errBonosExist } = await supabase
         .from('bonos_solicitados')
         .select('id, estado, distancia_declarada')
         .eq('asignacion_id', asigId)
@@ -54,6 +54,13 @@ async function upsertBonoDistanciaAdmin(asigId, usuarioPagadoId, km, ahora) {
         .neq('estado', 'desvinculado_por_cambio_designacion')
         .order('created_at', { ascending: false })
         .limit(1);
+    // P0 (2026-12-08): antes, si esta lectura fallaba, se insertaba un bono
+    // NUEVO aunque ya existiera uno (bono duplicado). Mismo tratamiento que
+    // los demás errores de esta función: no se escribe y se informa.
+    if (errBonosExist) {
+        console.error(`[BONO-ADMIN] Error leyendo bono existente de ${asigId}: ${errBonosExist.message}`);
+        return { mensajeBono: 'No se pudo verificar la solicitud de bono existente; no se registró ningún bono. Vuelva a guardar los km para reintentar.', bonoCreado: null };
+    }
     const existing = bonosExist?.[0];
 
     // Si el bono ya está aprobado/modificado y el km no cambió → dejarlo intacto

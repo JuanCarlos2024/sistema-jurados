@@ -874,10 +874,13 @@ router.post('/pruebas/:id/asignar', async (req, res) => {
 
 router.delete('/asignaciones/:id', async (req, res) => {
     // Verificar si el jurado ya tiene intentos antes de eliminar
-    const { count } = await supabase
+    const { count, error: errIntentos } = await supabase
         .from('capacitacion_intentos')
         .select('id', { count: 'exact', head: true })
         .eq('asignacion_id', req.params.id);
+    // P0 (2026-12-08): capacitacion_intentos se borra en CASCADA con la
+    // asignación; si no se pudo verificar, nunca se borra.
+    if (errIntentos) { console.error('[capacitación] conteo de intentos:', errIntentos.message); return res.status(500).json({ error: 'No se pudo verificar si el jurado ya inició la prueba. No se quitó la asignación; intente nuevamente.' }); }
 
     if (count && count > 0) {
         return res.status(400).json({

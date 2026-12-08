@@ -549,11 +549,13 @@ router.post('/:id/enviar-aprobacion', soloNoComisionTecnica, async (req, res) =>
 // Resuelve casos que ya tienen decisión en evaluacion_respuestas_jurado pero
 // siguen en pendiente_analista/derivado_comision en evaluacion_casos (datos previos al fix).
 async function _sincronizarCasosAntesDePublicar(evalId, now) {
-    const { data: casosRaw } = await supabase
+    const { data: casosRaw, error: errCasosRaw } = await supabase
         .from('evaluacion_casos')
         .select('id, ciclo_id, tipo_caso, descuento_puntos, estado, decision_analista, decision_comision')
         .eq('evaluacion_id', evalId)
         .in('estado', ['pendiente_analista', 'derivado_comision']);
+    // P0 (2026-12-08): un error de lectura nunca se trata como "no hay casos".
+    if (errCasosRaw) return { error: errCasosRaw };
 
     // Migración 103: un caso que el ANALISTA derivó a la Comisión solo se
     // resuelve con la decisión de la Comisión — nunca aquí (antes se marcaba
@@ -562,10 +564,14 @@ async function _sincronizarCasosAntesDePublicar(evalId, now) {
     if (casos.length === 0) return;
 
     const casoIds = casos.map(c => c.id);
-    const { data: resps } = await supabase
+    const { data: resps, error: errResps } = await supabase
         .from('evaluacion_respuestas_jurado')
         .select('caso_id, decision, decision_analista, decision_comite, descuento_final')
         .in('caso_id', casoIds);
+    // P0 (2026-12-08): antes, si esta lectura fallaba, cada caso se resolvía
+    // como "confirmado" (con descuento) ignorando las decisiones sobre los
+    // rechazos. Se detiene ANTES de cualquier escritura.
+    if (errResps) return { error: errResps };
 
     const respsPorCaso = {};
     for (const r of (resps || [])) {
@@ -602,11 +608,13 @@ async function _sincronizarCasosAntesDePublicar(evalId, now) {
                 : 'reglamentaria_confirmada';
         }
 
-        await supabase.from('evaluacion_casos').update({
+        const { error: errResolver } = await supabase.from('evaluacion_casos').update({
             estado: 'resuelto',
             resolucion_final,
             updated_at: now
         }).eq('id', caso.id);
+        // P0 (2026-12-08): una escritura fallida detiene la aprobación antes de publicar.
+        if (errResolver) return { error: errResolver };
 
         ciclosAfectados.add(caso.ciclo_id);
     }
@@ -634,7 +642,11 @@ router.post('/:id/aprobar', soloRolEvaluacion('jefe_area'), async (req, res) => 
     const now = new Date().toISOString();
 
     // Sincronizar casos que tienen decisión en respuestas_jurado pero siguen como pendientes
-    await _sincronizarCasosAntesDePublicar(req.params.id, now);
+    const sync = await _sincronizarCasosAntesDePublicar(req.params.id, now);
+    if (sync && sync.error) {
+        console.error('[aprobar evaluación] sincronización de casos:', sync.error.message);
+        return res.status(500).json({ error: 'No se pudieron verificar los casos antes de publicar. La evaluación no se publicó; intente nuevamente.' });
+    }
 
     const { data, error } = await supabase.rpc('publicar_evaluacion', {
         p_evaluacion_id: req.params.id,

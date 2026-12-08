@@ -564,10 +564,12 @@ async function cerrarCicloNormal(req, res) {
                     ? 'interpretativa_confirmada'
                     : 'reglamentaria_confirmada';
             }
-            await supabase
+            const { error: errResolverDA } = await supabase
                 .from('evaluacion_casos')
                 .update({ estado: 'resuelto', estado_consolidado: null, resolucion_final, updated_at: now })
                 .eq('id', caso.id);
+            // P0 (2026-12-08): una escritura fallida nunca da paso al cierre del ciclo.
+            if (errResolverDA) { console.error('[cerrar ciclo] resolver caso', caso.id, errResolverDA.message); return res.status(500).json({ error: 'No se pudo actualizar uno de los casos. El ciclo no se cerró; los casos ya actualizados quedaron correctos y puede reintentar el cierre.' }); }
         }
 
         // Generar registros de cierre para jurados que no comentaron (solo ciclos con casos)
@@ -654,26 +656,33 @@ async function cerrarCicloNormal(req, res) {
 
     if (casosVisibles && casosVisibles.length > 0) {
         // Jurados activos del rodeo
-        const { data: juradoAsigs } = await supabase
+        const { data: juradoAsigs, error: errJurados } = await supabase
             .from('asignaciones')
             .select('id, usuarios_pagados!inner(tipo_persona)')
             .eq('rodeo_id', ciclo.evaluacion.rodeo_id)
             .eq('estado', 'activo')
             .neq('estado_designacion', 'rechazado')
             .eq('tipo_persona', 'jurado'); // función con la que participó en ESA designación (no la vigente)
+        // P0 (2026-12-08): antes, si esta lectura fallaba, no había jurados y cada
+        // caso se resolvía como "aceptado" (descuento confirmado) ignorando los
+        // rechazos reales. Se detiene ANTES de cualquier escritura.
+        if (errJurados) { console.error('[cerrar ciclo] jurados del rodeo:', errJurados.message); return res.status(500).json({ error: 'No se pudieron leer los jurados del rodeo. El ciclo no se cerró; intente nuevamente.' }); }
 
         const juradoIds    = (juradoAsigs || []).map(a => a.id);
         const totalJurados = juradoIds.length;
         const casoIds      = casosVisibles.map(c => c.id);
 
         // Batch: todas las respuestas existentes para estos casos
-        const { data: todasRespuestas } = juradoIds.length > 0
+        const { data: todasRespuestas, error: errRespuestas } = juradoIds.length > 0
             ? await supabase
                 .from('evaluacion_respuestas_jurado')
                 .select('caso_id, asignacion_id, decision')
                 .in('caso_id', casoIds)
                 .in('asignacion_id', juradoIds)
-            : { data: [] };
+            : { data: [], error: null };
+        // P0 (2026-12-08): antes, si esta lectura fallaba, todos los casos se
+        // trataban como "sin respuestas" y se resolvían ignorando los rechazos.
+        if (errRespuestas) { console.error('[cerrar ciclo] respuestas de los jurados:', errRespuestas.message); return res.status(500).json({ error: 'No se pudieron leer las respuestas de los jurados. El ciclo no se cerró; intente nuevamente.' }); }
 
         const respPorCaso = {};
         for (const r of (todasRespuestas || [])) {
@@ -698,7 +707,9 @@ async function cerrarCicloNormal(req, res) {
             }
         }
         if (sinRespInserts.length > 0) {
-            await supabase.from('evaluacion_respuestas_jurado').insert(sinRespInserts);
+            const { error: errSinResp } = await supabase.from('evaluacion_respuestas_jurado').insert(sinRespInserts);
+            // P0 (2026-12-08): sin estos registros no se actualiza ningún caso.
+            if (errSinResp) { console.error('[cerrar ciclo] registrar sin respuesta:', errSinResp.message); return res.status(500).json({ error: 'No se pudieron registrar las respuestas faltantes. El ciclo no se cerró; intente nuevamente.' }); }
         }
 
         // Actualizar estado de cada caso
@@ -717,10 +728,11 @@ async function cerrarCicloNormal(req, res) {
                         ? 'interpretativa_confirmada'
                         : 'reglamentaria_confirmada';
                 }
-                await supabase
+                const { error: errUpdInc } = await supabase
                     .from('evaluacion_casos')
                     .update({ estado: 'resuelto', estado_consolidado: 'incompleto', resolucion_final, updated_at: now })
                     .eq('id', caso.id);
+                if (errUpdInc) { console.error('[cerrar ciclo] resolver caso', caso.id, errUpdInc.message); return res.status(500).json({ error: 'No se pudo actualizar uno de los casos. El ciclo no se cerró; los casos ya actualizados quedaron correctos y puede reintentar el cierre.' }); }
                 continue;
             }
 
@@ -734,10 +746,11 @@ async function cerrarCicloNormal(req, res) {
                         ? 'interpretativa_confirmada'
                         : 'reglamentaria_confirmada';
                 }
-                await supabase
+                const { error: errUpdAcep } = await supabase
                     .from('evaluacion_casos')
                     .update({ estado: 'resuelto', estado_consolidado: 'aceptado', resolucion_final, updated_at: now })
                     .eq('id', caso.id);
+                if (errUpdAcep) { console.error('[cerrar ciclo] resolver caso', caso.id, errUpdAcep.message); return res.status(500).json({ error: 'No se pudo actualizar uno de los casos. El ciclo no se cerró; los casos ya actualizados quedaron correctos y puede reintentar el cierre.' }); }
                 continue;
             }
 
@@ -753,10 +766,11 @@ async function cerrarCicloNormal(req, res) {
                 }
             }
 
-            await supabase
+            const { error: errUpdPend } = await supabase
                 .from('evaluacion_casos')
                 .update({ estado: 'pendiente_analista', estado_consolidado, updated_at: now })
                 .eq('id', caso.id);
+            if (errUpdPend) { console.error('[cerrar ciclo] caso a revisión', caso.id, errUpdPend.message); return res.status(500).json({ error: 'No se pudo actualizar uno de los casos. El ciclo no se cerró; los casos ya actualizados quedaron correctos y puede reintentar el cierre.' }); }
         }
     }
 
