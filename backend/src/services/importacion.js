@@ -464,7 +464,7 @@ async function procesarImportacion(buffer, nombreArchivo, adminId, adminIp) {
 
             // Buscar o crear rodeo (agrupamos por fecha + club + tipo)
             let rodeoId;
-            const { data: rodeoExistente } = await supabase
+            const { data: rodeoExistente, error: errRodeoEx } = await supabase
                 .from('rodeos')
                 .select('id')
                 .eq('fecha', fechaNorm)
@@ -472,6 +472,8 @@ async function procesarImportacion(buffer, nombreArchivo, adminId, adminIp) {
                 .eq('tipo_rodeo_id', tipoEncontrado.id)
                 .neq('estado', 'anulado')
                 .limit(1);
+            // P0 (2026-12-07): antes, si esta búsqueda fallaba, se creaba un rodeo duplicado.
+            if (errRodeoEx) throw new Error('No se pudo verificar si el rodeo ya existe: ' + errRodeoEx.message);
 
             if (rodeoExistente && rodeoExistente.length > 0) {
                 rodeoId = rodeoExistente[0].id;
@@ -530,7 +532,7 @@ async function procesarImportacion(buffer, nombreArchivo, adminId, adminIp) {
         try {
             const { club, asociacion, fechaNorm, tipoEncontrado } = item;
 
-            const { data: rodeoExistente } = await supabase
+            const { data: rodeoExistente, error: errRodeoEx } = await supabase
                 .from('rodeos')
                 .select('id')
                 .eq('fecha', fechaNorm)
@@ -538,6 +540,8 @@ async function procesarImportacion(buffer, nombreArchivo, adminId, adminIp) {
                 .eq('tipo_rodeo_id', tipoEncontrado.id)
                 .neq('estado', 'anulado')
                 .limit(1);
+            // P0 (2026-12-07): antes, si esta búsqueda fallaba, se creaba un rodeo duplicado.
+            if (errRodeoEx) throw new Error('No se pudo verificar si el rodeo ya existe: ' + errRodeoEx.message);
 
             if (!rodeoExistente || rodeoExistente.length === 0) {
                 const { error: errR } = await supabase

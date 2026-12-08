@@ -258,11 +258,17 @@ router.post('/', async (req, res) => {
         // Validar disponibilidad solo para jurados
         if (tipo_persona === 'jurado' && rodeo.fecha) {
             // 1. Disponibilidad declarada para todas las fechas del rodeo
-            const { data: dispRows } = await supabase
+            const { data: dispRows, error: errDisp } = await supabase
                 .from('disponibilidad_usuarios')
                 .select('fecha')
                 .eq('usuario_pagado_id', usuario_pagado_id)
                 .in('fecha', _fechasRodeo);
+            // P0 (2026-12-07): un error de lectura ya no se interpreta como "no existe".
+            if (errDisp) {
+                console.error('[designaciones] verificación de disponibilidad:', errDisp.message);
+                erroresCreacion.push({ error: 'No se pudo verificar la disponibilidad del jurado. No se creó la designación; intente nuevamente.', usuario_pagado_id });
+                continue;
+            }
 
             const dispDeclSet = new Set((dispRows || []).map(d => d.fecha));
             const faltaDisp = !_fechasRodeo.every(f => dispDeclSet.has(f));
@@ -275,12 +281,19 @@ router.post('/', async (req, res) => {
             }
 
             // 2. Sin asignaciones en otro rodeo que cruce fechas
-            const { data: otrasAsig } = await supabase
+            const { data: otrasAsig, error: errOtras } = await supabase
                 .from('asignaciones')
                 .select('id, rodeos!inner(fecha, duracion_dias, club)')
                 .eq('usuario_pagado_id', usuario_pagado_id)
                 .neq('rodeo_id', rodeo_id)
                 .neq('estado', 'anulado');
+            // P0 (2026-12-07): antes, si esta lectura fallaba, no se detectaba
+            // ningún cruce de fechas y la designación se creaba igual.
+            if (errOtras) {
+                console.error('[designaciones] verificación de cruce de fechas:', errOtras.message);
+                erroresCreacion.push({ error: 'No se pudo verificar el cruce de fechas del jurado. No se creó la designación; intente nuevamente.', usuario_pagado_id });
+                continue;
+            }
 
             let hayConflicto = false;
             for (const a of (otrasAsig || [])) {
@@ -1321,12 +1334,13 @@ router.post('/pendientes/:id/resolver', async (req, res) => {
     const { usuario_pagado_id, tipo_rodeo_id, club, asociacion, fecha, accion } = req.body;
     // accion: 'insertar' | 'descartar'
 
-    const { data: pendiente } = await supabase
+    const { data: pendiente, error: errPend } = await supabase
         .from('importaciones_pendientes')
         .select('*')
         .eq('id', req.params.id)
-        .single();
-
+        .maybeSingle();
+    // P0 (2026-12-07): un error de lectura ya no se interpreta como "no existe".
+    if (errPend) { console.error('[designaciones] No se pudo leer el registro pendiente:', errPend.message); return res.status(500).json({ error: 'No se pudo leer el registro pendiente.' }); }
     if (!pendiente) return res.status(404).json({ error: 'Registro pendiente no encontrado' });
     if (pendiente.estado !== 'pendiente') {
         return res.status(400).json({ error: 'Este registro ya fue resuelto' });
@@ -1370,18 +1384,20 @@ router.post('/pendientes/:id/resolver', async (req, res) => {
 
         // Crear rodeo si no existe
         let rodeoId;
-        const { data: rodeoExistente } = await supabase
+        const { data: rodeoExistente, error: errRodeoEx } = await supabase
             .from('rodeos')
             .select('id')
             .eq('fecha', fechaFinal)
             .ilike('club', clubFinal)
             .eq('tipo_rodeo_id', tipo_rodeo_id)
             .limit(1);
+        // P0 (2026-12-07): antes, si esta búsqueda fallaba, se creaba un rodeo DUPLICADO.
+        if (errRodeoEx) { console.error('[designaciones] No se pudo verificar si el rodeo ya existe:', errRodeoEx.message); return res.status(500).json({ error: 'No se pudo verificar si el rodeo ya existe. No se registró nada; intente nuevamente.' }); }
 
         if (rodeoExistente && rodeoExistente.length > 0) {
             rodeoId = rodeoExistente[0].id;
         } else {
-            const { data: nuevoRodeo } = await supabase
+            const { data: nuevoRodeo, error: errNuevoRodeo } = await supabase
                 .from('rodeos')
                 .insert({
                     club: clubFinal,
@@ -1396,10 +1412,11 @@ router.post('/pendientes/:id/resolver', async (req, res) => {
                 })
                 .select()
                 .single();
+            if (errNuevoRodeo || !nuevoRodeo) { console.error('[designaciones] crear rodeo:', errNuevoRodeo?.message || 'sin respuesta'); return res.status(500).json({ error: 'No se pudo crear el rodeo. No se creó la designación; intente nuevamente.' }); }
             rodeoId = nuevoRodeo.id;
         }
 
-        const { data: asignacion } = await supabase
+        const { data: asignacion, error: errAsigIns } = await supabase
             .from('asignaciones')
             .insert({
                 rodeo_id: rodeoId,
@@ -1418,7 +1435,11 @@ router.post('/pendientes/:id/resolver', async (req, res) => {
             .select()
             .single();
 
-        await supabase
+        if (errAsigIns || !asignacion) { console.error('[designaciones] crear designación:', errAsigIns?.message || 'sin respuesta'); return res.status(500).json({ error: 'No se pudo crear la designación; intente nuevamente (el rodeo, si se creó, se reutilizará).' }); }
+
+        // P0 (2026-12-07): si no se marca como resuelto, el mismo pendiente
+        // podría resolverse otra vez y duplicar la designación — se informa.
+        const { error: errMarca } = await supabase
             .from('importaciones_pendientes')
             .update({
                 estado: 'resuelto',
@@ -1428,6 +1449,7 @@ router.post('/pendientes/:id/resolver', async (req, res) => {
                 resuelto_at: new Date().toISOString()
             })
             .eq('id', req.params.id);
+        if (errMarca) { console.error('[designaciones] marcar pendiente resuelto:', errMarca.message); return res.status(500).json({ error: 'La designación se creó, pero no se pudo marcar el pendiente como resuelto. No lo resuelva otra vez; contacte al administrador del sistema.', asignacion }); }
 
         return res.json({ mensaje: 'Registro resuelto e insertado', asignacion });
     }

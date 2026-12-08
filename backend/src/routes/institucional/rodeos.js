@@ -280,7 +280,7 @@ router.post('/:rodeo_id/seleccionar-delegado', soloRolInstitucional('delegado_as
     // Delegado Rentado vigente, ni siquiera se permite declarar una
     // preferencia institucional (evita confusión: la asociación no puede
     // "elegir" un delegado para un rodeo que no le corresponde).
-    const { data: designacionVigente } = await supabase
+    const { data: designacionesVigentes, error: errVig } = await supabase
         .from('asignaciones')
         .select('id')
         .eq('rodeo_id', rodeo.id)
@@ -288,7 +288,12 @@ router.post('/:rodeo_id/seleccionar-delegado', soloRolInstitucional('delegado_as
         .eq('estado', 'activo')
         .eq('publicado', true)
         .neq('estado_designacion', 'rechazado')
-        .maybeSingle();
+        .limit(1);
+    // P0 (2026-12-07): antes (maybeSingle sin verificar error) un fallo de
+    // lectura —o más de un Delegado Rentado vigente— se interpretaba como
+    // "sin delegado designado" y se confirmaba el delegado institucional.
+    if (errVig) { console.error('[delegado institucional] No se pudo verificar si el rodeo tiene un Delegado Rentado designado:', errVig.message); return res.status(500).json({ error: 'No se pudo verificar si el rodeo tiene un Delegado Rentado designado.' }); }
+    const designacionVigente = (designacionesVigentes || [])[0] || null;
     if (designacionVigente) {
         return res.status(409).json({
             error: 'Este rodeo tiene un Delegado Rentado designado. La cartilla corresponde a dicho delegado.',

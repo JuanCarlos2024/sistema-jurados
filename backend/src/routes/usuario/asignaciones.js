@@ -184,6 +184,17 @@ router.patch('/:id/km', async (req, res) => {
 
     const ahora = new Date().toISOString();
 
+    // P0 (2026-12-07): el bono existente se lee ANTES de cualquier escritura y
+    // su error se verifica — antes, si esta lectura fallaba, se creaba un
+    // SEGUNDO bono para la misma designación en vez de actualizar el existente.
+    const { data: bonosExistentes, error: errBonosEx } = await supabase
+        .from('bonos_solicitados')
+        .select('id, estado, monto_solicitado, monto_aprobado')
+        .eq('asignacion_id', req.params.id)
+        .order('created_at', { ascending: false })
+        .limit(1);
+    if (errBonosEx) { console.error('[cambio de km] No se pudo leer la solicitud de bono de esta designación:', errBonosEx.message); return res.status(500).json({ error: 'No se pudo leer la solicitud de bono de esta designación. No se registró ningún cambio; intente nuevamente.' }); }
+
     // Actualizar distancia_km en la asignación
     const { error: errUpd } = await supabase
         .from('asignaciones')
@@ -195,14 +206,7 @@ router.patch('/:id/km', async (req, res) => {
     const config = await obtenerBonoParaDistancia(km);
     console.log(`[BONO-KM] asig=${req.params.id} km=${km} config=${config ? config.nombre : 'null'}`);
 
-    // Buscar bono más reciente para esta asignación
-    const { data: bonosExistentes } = await supabase
-        .from('bonos_solicitados')
-        .select('id, estado, monto_solicitado, monto_aprobado')
-        .eq('asignacion_id', req.params.id)
-        .order('created_at', { ascending: false })
-        .limit(1);
-
+    // Bono más reciente de esta asignación (leído arriba, antes de escribir).
     const existing = bonosExistentes?.[0];
     let bonoResultado = null;
     let mensajeBono   = '';

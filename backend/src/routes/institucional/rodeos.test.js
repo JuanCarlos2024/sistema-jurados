@@ -479,10 +479,26 @@ describe('POST /institucional/rodeos/:rodeo_id/seleccionar-delegado (Fase 3.3)',
     });
 
     test('Rentado vigente para este rodeo -> 409, nunca permite declarar una preferencia institucional', async () => {
-        respuestas.asignaciones = { maybeSingle: { data: { id: 'asig-1' }, error: null } };
+        // P0 (2026-12-07): la verificación se lee como lista (limit 1) — "más de uno" nunca se confunde con "ninguno".
+        respuestas.asignaciones = { list: { data: [{ id: 'asig-1' }], error: null } };
         const res = await llamarPost('/rodeo-osorno-1/seleccionar-delegado', { delegado_asociacion_id: 'del-1' }, { authorization: `Bearer ${tokenInstitucional(ID_OSORNO)}` });
         expect(res.statusCode).toBe(409);
         expect(res.jsonBody.code).toBe('DELEGADO_RENTADO_DESIGNADO');
+    });
+
+    test('P0: si falla la verificación del Delegado Rentado vigente -> 500 y NUNCA confirma un delegado institucional', async () => {
+        respuestas.asignaciones = { list: { data: null, error: { message: 'TypeError: fetch failed' } } };
+        const res = await llamarPost('/rodeo-osorno-1/seleccionar-delegado', { delegado_asociacion_id: 'del-1' }, { authorization: `Bearer ${tokenInstitucional(ID_OSORNO)}` });
+        expect(res.statusCode).toBe(500);
+        expect(res.jsonBody.error).toMatch(/Delegado Rentado designado/); expect(res.jsonBody.error).not.toMatch(/fetch failed|TypeError/);
+        expect(supabase.rpc).not.toHaveBeenCalled();
+    });
+
+    test('P0: dos Delegados Rentados vigentes (anomalía) -> 409, nunca "sin delegado"', async () => {
+        respuestas.asignaciones = { list: { data: [{ id: 'asig-1' }], error: null } };
+        const res = await llamarPost('/rodeo-osorno-1/seleccionar-delegado', { delegado_asociacion_id: 'del-1' }, { authorization: `Bearer ${tokenInstitucional(ID_OSORNO)}` });
+        expect(res.statusCode).toBe(409);
+        expect(supabase.rpc).not.toHaveBeenCalled();
     });
 
     test('Verificación previa a publicación — Cartilla de Delegado oficial adjunta -> 409 CARTILLA_DELEGADO_ADJUNTA, nunca llega a confirmar un responsable', async () => {

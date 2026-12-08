@@ -1250,11 +1250,14 @@ router.post('/:id/finalizar', soloRolEvaluacion('jefe_area'), async (req, res) =
     }
 
     // Obtener todos los casos no resueltos
-    const { data: casosNoResueltos } = await supabase
+    const { data: casosNoResueltos, error: errCasos } = await supabase
         .from('evaluacion_casos')
         .select('id, ciclo_id, tipo_caso, descuento_puntos, estado, decision_analista, decision_comision')
         .eq('evaluacion_id', evalId)
         .neq('estado', 'resuelto');
+    // P0 (2026-12-07): antes, si esta lectura fallaba, se consideraba que no
+    // había casos pendientes y la evaluación se finalizaba (y autopublicaba).
+    if (errCasos) { console.error('[finalizar evaluación] No se pudieron leer los casos de la evaluación:', errCasos.message); return res.status(500).json({ error: 'No se pudieron leer los casos de la evaluación. La evaluación no se finalizó.' }); }
 
     // Migración 103: los casos derivados por el analista esperan la decisión
     // de la Comisión — "Finalizar" no puede resolverlos por ella.
@@ -1270,11 +1273,14 @@ router.post('/:id/finalizar', soloRolEvaluacion('jefe_area'), async (req, res) =
         const casoIds = casos.map(c => c.id);
 
         // Buscar respuestas de rechaza sin decisión final
-        const { data: respsPendientes } = await supabase
+        const { data: respsPendientes, error: errResps } = await supabase
             .from('evaluacion_respuestas_jurado')
             .select('id, caso_id, decision_analista, decision_comite')
             .in('caso_id', casoIds)
             .eq('decision', 'rechaza');
+        // P0 (2026-12-07): antes, si esta lectura fallaba, se consideraba que no
+        // había respuestas pendientes y la evaluación se finalizaba igual.
+        if (errResps) { console.error('[finalizar evaluación] No se pudieron verificar las respuestas de los jurados:', errResps.message); return res.status(500).json({ error: 'No se pudieron verificar las respuestas de los jurados. La evaluación no se finalizó.' }); }
 
         const sinDecision = (respsPendientes || []).filter(r =>
             !r.decision_analista ||
@@ -1288,11 +1294,14 @@ router.post('/:id/finalizar', soloRolEvaluacion('jefe_area'), async (req, res) =
         }
 
         // Todas las respuestas están decididas — sincronizar casos
-        const { data: respsConDesc } = await supabase
+        const { data: respsConDesc, error: errDesc } = await supabase
             .from('evaluacion_respuestas_jurado')
             .select('caso_id, descuento_final')
             .in('caso_id', casoIds)
             .eq('decision', 'rechaza');
+        // P0 (2026-12-07): antes, si esta lectura fallaba, TODOS los casos se
+        // resolvían como "sin_descuento" (descuentos perdidos → notas alteradas).
+        if (errDesc) { console.error('[finalizar evaluación] No se pudieron leer los descuentos de las respuestas:', errDesc.message); return res.status(500).json({ error: 'No se pudieron leer los descuentos de las respuestas. La evaluación no se finalizó.' }); }
 
         const descPorCaso = {};
         for (const r of (respsConDesc || [])) {
@@ -1312,21 +1321,25 @@ router.post('/:id/finalizar', soloRolEvaluacion('jefe_area'), async (req, res) =
                     ? 'interpretativa_confirmada'
                     : 'reglamentaria_confirmada';
             }
-            await supabase.from('evaluacion_casos').update({
+            const { error: errUpdCaso } = await supabase.from('evaluacion_casos').update({
                 estado: 'resuelto',
                 resolucion_final,
                 updated_at: now
             }).eq('id', caso.id);
+            // P0: un caso no actualizado nunca debe dar paso al cierre/publicación.
+            if (errUpdCaso) { console.error('[finalizar evaluación] resolver caso', caso.id, errUpdCaso.message); return res.status(500).json({ error: 'No se pudo resolver uno de los casos. La evaluación no se finalizó; reintente (la operación es repetible).' }); }
         }
 
         // Cerrar ciclos donde todos los casos quedaron resueltos
         const cicloIds = [...new Set(casos.map(c => c.ciclo_id))];
         for (const cicloId of cicloIds) {
-            const { data: noResueltos } = await supabase
+            const { data: noResueltos, error: errNoRes } = await supabase
                 .from('evaluacion_casos')
                 .select('id')
                 .eq('ciclo_id', cicloId)
                 .neq('estado', 'resuelto');
+            // P0: antes, un error aquí cerraba el ciclo como si no quedaran casos.
+            if (errNoRes) { console.error('[finalizar evaluación] verificar ciclo', cicloId, errNoRes.message); return res.status(500).json({ error: 'No se pudo verificar el estado de un ciclo. La evaluación no se finalizó; reintente.' }); }
 
             if (!noResueltos || noResueltos.length === 0) {
                 await supabase.from('evaluacion_ciclos')

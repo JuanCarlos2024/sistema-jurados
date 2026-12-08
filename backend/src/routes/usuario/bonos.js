@@ -51,13 +51,16 @@ router.post('/', async (req, res) => {
     }
 
     // Verificar que no tenga ya un bono activo (pendiente o aprobado)
-    const { data: bonoExistente } = await supabase
+    const { data: bonoExistente, error: errBonoEx } = await supabase
         .from('bonos_solicitados')
         .select('id, estado')
         .eq('asignacion_id', asignacion_id)
         .eq('usuario_pagado_id', req.usuario.id)
         .in('estado', ['pendiente', 'aprobado', 'modificado'])
         .limit(1);
+    // P0 (2026-12-07): antes, si esta lectura fallaba, se creaba un SEGUNDO
+    // bono para la misma designación (la base no lo impide).
+    if (errBonoEx) { console.error('[bonos] No se pudo verificar si ya existe un bono para esta designación:', errBonoEx.message); return res.status(500).json({ error: 'No se pudo verificar si ya existe un bono para esta designación. No se registró la solicitud; intente nuevamente.' }); }
 
     if (bonoExistente && bonoExistente.length > 0) {
         return res.status(400).json({
