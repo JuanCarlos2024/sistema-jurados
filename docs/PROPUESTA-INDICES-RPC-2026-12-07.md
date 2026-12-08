@@ -83,6 +83,40 @@ DROP INDEX CONCURRENTLY IF EXISTS public.idx_auditoria_tabla_registro;
 - No modifica datos ni código: la aplicación funciona igual con o sin el índice.
 - Si una creación concurrente queda `INVALID`, se elimina con el mismo comando y se reintenta.
 
+## Restricción propuesta: un solo bono activo por designación (requiere autorización)
+
+### Riesgo
+- Los hotfix `7132de5` y `0f5539f` impiden el bono duplicado cuando **falla una lectura**.
+- No lo impiden con **dos solicitudes simultáneas**: ambas leen "sin bono" y ambas insertan.
+- `bonos_solicitados` no tiene ninguna restricción única, solo la clave primaria `id`.
+- Afecta al Portal del Jurado (solicitud de bono y cambio de km) y al km desde administración.
+
+### Estado actual (revisado el 2026-12-08, solo lectura)
+- Hay 4 designaciones con 2 bonos.
+- En todas, uno está `desvinculado_por_cambio_designacion` (el titular anterior de un reemplazo) y solo uno sigue activo, lo que es legítimo.
+- No hay designaciones con más de un bono **activo**, así que el índice puede crearse sin conflictos.
+
+### Migración propuesta (no aplicada)
+
+```sql
+-- database/migrations/1xx_bono_activo_unico_por_asignacion.sql
+CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS uq_bonos_activo_por_asignacion
+    ON public.bonos_solicitados (asignacion_id)
+    WHERE estado NOT IN ('rechazado', 'desvinculado_por_cambio_designacion');
+```
+
+Antes de aplicarla, verificar que esa lista de estados "no activos" sea la regla de negocio vigente.
+
+### Efecto
+- La segunda inserción simultánea falla con el código 23505.
+- Las rutas ya tratan el error de inserción respondiendo error, sin crear el bono. Convendría traducir el 23505 a un mensaje "ya existe una solicitud de bono", como cambio de código aparte.
+
+### Reversión
+
+```sql
+DROP INDEX CONCURRENTLY IF EXISTS public.uq_bonos_activo_por_asignacion;
+```
+
 ## Funciones SQL de solo lectura (RPC): no autorizadas
 
 Ofrecerían una fotografía transaccional (un solo `SELECT` en una transacción) y un único viaje de red.

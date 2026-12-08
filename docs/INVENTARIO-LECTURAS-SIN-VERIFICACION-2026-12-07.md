@@ -13,15 +13,15 @@ La clasificación automática inicial marcaba 255 como P0 (cualquier lectura sin
 
 ## Resumen
 
-Clasificación después de la revisión manual del 2026-12-08 (330 lecturas `{ data }` del inventario más 16 lecturas `{ count }` revisadas aparte):
+Clasificación definitiva tras la revisión manual del 2026-12-08. Las cantidades se concilian por separado: el inventario automático tiene 330 lecturas `{ data }` y la revisión manual agregó 16 lecturas `{ count }` que el análisis estático no detectaba.
 
-| Prioridad | En la tabla | Estado |
-|---|---|---|
-| P0 | 18 | 14 publicadas en `7132de5`; 4 nuevas corregidas en `fix/lecturas-p0-adicionales` (local, sin publicar), más 1 lectura `count` (capacitaciones) |
-| P1 | 15 | Corregidas en `fix/lecturas-p1` (local, sin publicar), más 5 lecturas `count` |
-| P2 | 259 | Inventariadas para mantenimiento progresivo |
-| P3 | 38 | Inventariadas (incluye 4 falsos positivos) |
-| **Total** | **330** | |
+| Prioridad | Lecturas `{ data }` | Lecturas `{ count }` | Estado |
+|---|---|---|---|
+| P0 | 20 | 1 | **Todas corregidas y publicadas.** 14 en `7132de5`. 4 nuevas y el `count` de capacitaciones en `0f5539f`. 2 de eliminación definitiva, reclasificadas desde P1, en `6bc4cc8` |
+| P1 | 13 | 5 | **Todas corregidas y publicadas** en `6bc4cc8` |
+| P2 | 259 | 10 | Mantenimiento progresivo |
+| P3 | 38 | 0 | Mantenimiento progresivo (incluye 4 falsos positivos) |
+| **Total** | **330** | **16** | |
 
 Clasificación automática original: P0 14 (corregidas), P1 68, P2 215, P3 33.
 
@@ -37,7 +37,7 @@ Criterio de gravedad:
 - Por eso, un ciclo cerrado por error no puede publicar una nota con casos pendientes, pero sí deja un estado inconsistente. Eso es P1.
 - En cambio, resolver casos ignorando rechazos sí altera la nota publicada. Eso es P0.
 
-### Reclasificadas como P0: hotfix independiente `fix/lecturas-p0-adicionales` (local, sin publicar)
+### Reclasificadas como P0: publicadas en `0f5539f` (2026-12-08)
 
 | Archivo:línea | Operación | Antes, si la lectura fallaba | Corrección |
 |---|---|---|---|
@@ -49,7 +49,9 @@ Criterio de gravedad:
 
 Pruebas: `lecturasCriticas.p0b.test.js`, 11 pruebas. Las 6 de fallo inyectado fallan con el código anterior y los 5 controles pasan en ambos.
 
-### P1 confirmadas: corrección local acotada (rama `fix/lecturas-p1`, sin publicar)
+### P1 confirmadas: publicadas en `6bc4cc8` (2026-12-08)
+
+La eliminación definitiva (`evaluaciones.js:1001 y 1009`) se **reclasificó a P0** al publicarla. Un paso fallido borraba la auditoría y los comentarios de una evaluación que seguía existiendo, con pérdida irreversible de trazabilidad. Ahora se verifica cada borrado y el proceso se detiene en el paso fallido, sin informar nunca éxito.
 
 | Archivo:línea | Operación | Riesgo |
 |---|---|---|
@@ -119,7 +121,7 @@ La columna "Prio" refleja la clasificación **después** de la revisión manual 
 | P0 | CORREGIDO, publicado en `7132de5` | routes/usuario/bonos.js:54 | POST / | bonos_solicitados | otro | financiero | sí | Ya verifica el error y responde 500 sin escribir. |
 | P0 | CORREGIDO, publicado en `7132de5` | services/importacion.js:467 | función procesarImportacion | rodeos | otro | otros | sí | Ya verifica el error y responde 500 sin escribir. |
 | P0 | CORREGIDO, publicado en `7132de5` | services/importacion.js:533 | función procesarImportacion | rodeos | otro | otros | sí | Ya verifica el error y responde 500 sin escribir. |
-| P0 | P0 nuevo; corregido en `fix/lecturas-p0-adicionales` (local, sin publicar) | routes/admin/asignaciones.js:49 | función upsertBonoDistanciaAdmin | bonos_solicitados | null→campos vacíos | designaciones | sí | Verificar el error antes de la escritura; si falla, abortar sin escribir (patrón del fix P0). |
+| P0 | P0 nuevo; CORREGIDO, publicado en `0f5539f` | routes/admin/asignaciones.js:49 | función upsertBonoDistanciaAdmin | bonos_solicitados | null→campos vacíos | designaciones | sí | Verificar el error antes de la escritura; si falla, abortar sin escribir (patrón del fix P0). |
 | P2 | Revisado: falla cerrada / protegido / informativo | routes/admin/asignaciones.js:181 | POST / | rodeos | otro | designaciones | sí | Verificar el error antes de la escritura; si falla, abortar sin escribir (patrón del fix P0). |
 | P2 | Revisado: falla cerrada / protegido / informativo | routes/admin/asignaciones.js:238 | POST / | usuarios_pagados | otro | designaciones | sí | Verificar el error antes de la escritura; si falla, abortar sin escribir (patrón del fix P0). |
 | P2 | Revisado: falla cerrada / protegido / informativo | routes/admin/asignaciones.js:385 | POST / | catalogo_motivos_designacion | otro | designaciones | sí | Verificar el error antes de la escritura; si falla, abortar sin escribir (patrón del fix P0). |
@@ -128,29 +130,29 @@ La columna "Prio" refleja la clasificación **después** de la revisión manual 
 | P2 | Revisado: falla cerrada / protegido / informativo | routes/admin/asignaciones.js:972 | POST /:id/estado | bonos_solicitados | null→campos vacíos | designaciones | sí | Verificar el error antes de la escritura; si falla, abortar sin escribir (patrón del fix P0). |
 | P2 | Revisado: falla cerrada / protegido / informativo | routes/admin/asignaciones.js:1349 | POST /pendientes/:id/resolver | usuarios_pagados | otro | designaciones | sí | Verificar el error antes de la escritura; si falla, abortar sin escribir (patrón del fix P0). |
 | P2 | Revisado: falla cerrada / protegido / informativo | routes/admin/asignaciones.js:1355 | POST /pendientes/:id/resolver | tipos_rodeo | otro | designaciones | sí | Verificar el error antes de la escritura; si falla, abortar sin escribir (patrón del fix P0). |
-| P1 | P1 confirmado; corregido en `fix/lecturas-p1` (local, sin publicar) | routes/admin/casos.js:263 | PATCH /:id/anular | evaluacion_casos | otro | evaluaciones/notas | sí | Verificar el error antes de la escritura; si falla, abortar sin escribir (patrón del fix P0). |
+| P1 | P1 confirmado; CORREGIDO, publicado en `6bc4cc8` | routes/admin/casos.js:263 | PATCH /:id/anular | evaluacion_casos | otro | evaluaciones/notas | sí | Verificar el error antes de la escritura; si falla, abortar sin escribir (patrón del fix P0). |
 | P2 | Revisado: falla cerrada / protegido / informativo | routes/admin/casos.js:311 | POST /:id/guardar-en-banco | evaluacion_ciclos | null→campos vacíos | evaluaciones/notas | sí | Verificar el error antes de la escritura; si falla, abortar sin escribir (patrón del fix P0). |
 | P2 | Revisado: falla cerrada / protegido / informativo | routes/admin/casos.js:317 | POST /:id/guardar-en-banco | evaluacion_banco_situaciones | otro | evaluaciones/notas | sí | Verificar el error antes de la escritura; si falla, abortar sin escribir (patrón del fix P0). |
 | P2 | Revisado: falla cerrada / protegido / informativo | routes/admin/casos.js:440 | POST /:id/decision-analista | evaluaciones | otro | evaluaciones/notas | sí | Verificar el error antes de la escritura; si falla, abortar sin escribir (patrón del fix P0). |
 | P2 | Revisado: falla cerrada / protegido / informativo | routes/admin/casos.js:447 | POST /:id/decision-analista | evaluaciones | otro | evaluaciones/notas | sí | Verificar el error antes de la escritura; si falla, abortar sin escribir (patrón del fix P0). |
-| P1 | P1 confirmado; corregido en `fix/lecturas-p1` (local, sin publicar) | routes/admin/casos.js:457 | POST /:id/decision-analista | evaluacion_casos | otro | evaluaciones/notas | sí | Verificar el error antes de la escritura; si falla, abortar sin escribir (patrón del fix P0). |
-| P1 | P1 confirmado; corregido en `fix/lecturas-p1` (local, sin publicar) | routes/admin/ciclos.js:69 | POST /:id/abrir | evaluacion_configuracion | null→campos vacíos | evaluaciones/notas | sí | Verificar el error antes de la escritura; si falla, abortar sin escribir (patrón del fix P0). |
+| P1 | P1 confirmado; CORREGIDO, publicado en `6bc4cc8` | routes/admin/casos.js:457 | POST /:id/decision-analista | evaluacion_casos | otro | evaluaciones/notas | sí | Verificar el error antes de la escritura; si falla, abortar sin escribir (patrón del fix P0). |
+| P1 | P1 confirmado; CORREGIDO, publicado en `6bc4cc8` | routes/admin/ciclos.js:69 | POST /:id/abrir | evaluacion_configuracion | null→campos vacíos | evaluaciones/notas | sí | Verificar el error antes de la escritura; si falla, abortar sin escribir (patrón del fix P0). |
 | P2 | Revisado: falla cerrada / protegido / informativo | routes/admin/ciclos.js:163 | POST /:id/reenviar-notificacion | evaluacion_configuracion | otro | evaluaciones/notas | sí | Verificar el error antes de la escritura; si falla, abortar sin escribir (patrón del fix P0). |
-| P1 | P1 confirmado; corregido en `fix/lecturas-p1` (local, sin publicar) | routes/admin/ciclos.js:323 | POST /:id/abrir-sin-casos | evaluacion_configuracion | null→campos vacíos | evaluaciones/notas | sí | Verificar el error antes de la escritura; si falla, abortar sin escribir (patrón del fix P0). |
-| P1 | P1 confirmado; corregido en `fix/lecturas-p1` (local, sin publicar) | routes/admin/ciclos.js:552 | función cerrarCicloNormal | evaluacion_casos | null→lista vacía | evaluaciones/notas | sí | Verificar el error antes de la escritura; si falla, abortar sin escribir (patrón del fix P0). |
-| P1 | P1 confirmado; corregido en `fix/lecturas-p1` (local, sin publicar) | routes/admin/ciclos.js:575 | función cerrarCicloNormal | asignaciones | null→lista vacía | evaluaciones/notas | sí | Verificar el error antes de la escritura; si falla, abortar sin escribir (patrón del fix P0). |
+| P1 | P1 confirmado; CORREGIDO, publicado en `6bc4cc8` | routes/admin/ciclos.js:323 | POST /:id/abrir-sin-casos | evaluacion_configuracion | null→campos vacíos | evaluaciones/notas | sí | Verificar el error antes de la escritura; si falla, abortar sin escribir (patrón del fix P0). |
+| P1 | P1 confirmado; CORREGIDO, publicado en `6bc4cc8` | routes/admin/ciclos.js:552 | función cerrarCicloNormal | evaluacion_casos | null→lista vacía | evaluaciones/notas | sí | Verificar el error antes de la escritura; si falla, abortar sin escribir (patrón del fix P0). |
+| P1 | P1 confirmado; CORREGIDO, publicado en `6bc4cc8` | routes/admin/ciclos.js:575 | función cerrarCicloNormal | asignaciones | null→lista vacía | evaluaciones/notas | sí | Verificar el error antes de la escritura; si falla, abortar sin escribir (patrón del fix P0). |
 | P2 | Revisado: falla cerrada / protegido / informativo | routes/admin/ciclos.js:585 | función cerrarCicloNormal | evaluacion_comentarios_jurado_ciclo | null→lista vacía | evaluaciones/notas | sí | Verificar el error antes de la escritura; si falla, abortar sin escribir (patrón del fix P0). |
-| P1 | P1 confirmado; corregido en `fix/lecturas-p1` (local, sin publicar) | routes/admin/ciclos.js:649 | función cerrarCicloNormal | evaluacion_casos | otro | evaluaciones/notas | sí | Verificar el error antes de la escritura; si falla, abortar sin escribir (patrón del fix P0). |
-| P0 | P0 nuevo; corregido en `fix/lecturas-p0-adicionales` (local, sin publicar) | routes/admin/ciclos.js:657 | función cerrarCicloNormal | asignaciones | null→lista vacía | evaluaciones/notas | sí | Verificar el error antes de la escritura; si falla, abortar sin escribir (patrón del fix P0). |
+| P1 | P1 confirmado; CORREGIDO, publicado en `6bc4cc8` | routes/admin/ciclos.js:649 | función cerrarCicloNormal | evaluacion_casos | otro | evaluaciones/notas | sí | Verificar el error antes de la escritura; si falla, abortar sin escribir (patrón del fix P0). |
+| P0 | P0 nuevo; CORREGIDO, publicado en `0f5539f` | routes/admin/ciclos.js:657 | función cerrarCicloNormal | asignaciones | null→lista vacía | evaluaciones/notas | sí | Verificar el error antes de la escritura; si falla, abortar sin escribir (patrón del fix P0). |
 | P2 | Revisado: falla cerrada / protegido / informativo | routes/admin/ciclos.js:970 | POST /:id/importar | evaluacion_casos | null→lista vacía | evaluaciones/notas | sí | Verificar el error antes de la escritura; si falla, abortar sin escribir (patrón del fix P0). |
-| P0 | P0 nuevo; corregido en `fix/lecturas-p0-adicionales` (local, sin publicar) | routes/admin/evaluaciones.js:550 | función _sincronizarCasosAntesDePublicar | evaluacion_casos | null→lista vacía | evaluaciones/notas | sí | Verificar el error antes de la escritura; si falla, abortar sin escribir (patrón del fix P0). |
-| P0 | P0 nuevo; corregido en `fix/lecturas-p0-adicionales` (local, sin publicar) | routes/admin/evaluaciones.js:563 | función _sincronizarCasosAntesDePublicar | evaluacion_respuestas_jurado | null→lista vacía | evaluaciones/notas | sí | Verificar el error antes de la escritura; si falla, abortar sin escribir (patrón del fix P0). |
-| P1 | P1 confirmado; corregido en `fix/lecturas-p1` (local, sin publicar) | routes/admin/evaluaciones.js:614 | función _sincronizarCasosAntesDePublicar | evaluacion_casos | otro | evaluaciones/notas | sí | Verificar el error antes de la escritura; si falla, abortar sin escribir (patrón del fix P0). |
+| P0 | P0 nuevo; CORREGIDO, publicado en `0f5539f` | routes/admin/evaluaciones.js:550 | función _sincronizarCasosAntesDePublicar | evaluacion_casos | null→lista vacía | evaluaciones/notas | sí | Verificar el error antes de la escritura; si falla, abortar sin escribir (patrón del fix P0). |
+| P0 | P0 nuevo; CORREGIDO, publicado en `0f5539f` | routes/admin/evaluaciones.js:563 | función _sincronizarCasosAntesDePublicar | evaluacion_respuestas_jurado | null→lista vacía | evaluaciones/notas | sí | Verificar el error antes de la escritura; si falla, abortar sin escribir (patrón del fix P0). |
+| P1 | P1 confirmado; CORREGIDO, publicado en `6bc4cc8` | routes/admin/evaluaciones.js:614 | función _sincronizarCasosAntesDePublicar | evaluacion_casos | otro | evaluaciones/notas | sí | Verificar el error antes de la escritura; si falla, abortar sin escribir (patrón del fix P0). |
 | P2 | Revisado: falla cerrada / protegido / informativo | routes/admin/evaluaciones.js:665 | POST /:id/devolver | evaluaciones | otro | evaluaciones/notas | sí | Verificar el error antes de la escritura; si falla, abortar sin escribir (patrón del fix P0). |
 | P2 | Revisado: falla cerrada / protegido / informativo | routes/admin/evaluaciones.js:763 | PATCH /:id/datos-deportivos | evaluaciones | otro | evaluaciones/notas | sí | Verificar el error antes de la escritura; si falla, abortar sin escribir (patrón del fix P0). |
 | P2 | Revisado: falla cerrada / protegido / informativo | routes/admin/evaluaciones.js:822 | PATCH /:id/datos-deportivos | evaluaciones | null→campos vacíos | evaluaciones/notas | sí | Verificar el error antes de la escritura; si falla, abortar sin escribir (patrón del fix P0). |
-| P1 | P1 confirmado; corregido en `fix/lecturas-p1` (local, sin publicar) | routes/admin/evaluaciones.js:1001 | DELETE /:id/definitivo | evaluacion_ciclos | null→lista vacía | evaluaciones/notas | sí | Verificar el error antes de la escritura; si falla, abortar sin escribir (patrón del fix P0). |
-| P1 | P1 confirmado; corregido en `fix/lecturas-p1` (local, sin publicar) | routes/admin/evaluaciones.js:1009 | DELETE /:id/definitivo | evaluacion_casos | null→lista vacía | evaluaciones/notas | sí | Verificar el error antes de la escritura; si falla, abortar sin escribir (patrón del fix P0). |
+| P0 | Reclasificado a P0 (pérdida de trazabilidad); CORREGIDO, publicado en `6bc4cc8` | routes/admin/evaluaciones.js:1001 | DELETE /:id/definitivo | evaluacion_ciclos | null→lista vacía | evaluaciones/notas | sí | Verificar el error antes de la escritura; si falla, abortar sin escribir (patrón del fix P0). |
+| P0 | Reclasificado a P0 (pérdida de trazabilidad); CORREGIDO, publicado en `6bc4cc8` | routes/admin/evaluaciones.js:1009 | DELETE /:id/definitivo | evaluacion_casos | null→lista vacía | evaluaciones/notas | sí | Verificar el error antes de la escritura; si falla, abortar sin escribir (patrón del fix P0). |
 | P2 | Revisado: falla cerrada / protegido / informativo | routes/admin/evaluaciones.js:1076 | función completarPasosCierreExcepcional | evaluacion_ciclos | null→lista vacía | evaluaciones/notas | sí | Verificar el error antes de la escritura; si falla, abortar sin escribir (patrón del fix P0). |
 | P2 | Revisado: falla cerrada / protegido / informativo | routes/admin/evaluaciones.js:1093 | función completarPasosCierreExcepcional | evaluaciones | null→campos vacíos | evaluaciones/notas | sí | Verificar el error antes de la escritura; si falla, abortar sin escribir (patrón del fix P0). |
 | P2 | Revisado: falla cerrada / protegido / informativo | routes/admin/evaluaciones.js:1097 | función completarPasosCierreExcepcional | evaluacion_auditoria | null→campos vacíos | evaluaciones/notas | sí | Verificar el error antes de la escritura; si falla, abortar sin escribir (patrón del fix P0). |
@@ -163,14 +165,14 @@ La columna "Prio" refleja la clasificación **después** de la revisión manual 
 | P2 | Revisado: falla cerrada / protegido / informativo | routes/admin/propuesta-designacion.js:245 | PATCH /tipos-rodeo/:id/clasificacion | clasificaciones_designacion | otro | designaciones | sí | Verificar el error antes de la escritura; si falla, abortar sin escribir (patrón del fix P0). |
 | P2 | Revisado: falla cerrada / protegido / informativo | routes/admin/propuesta-designacion.js:601 | POST /club-ubicacion | comunas_chile | otro | designaciones | sí | Verificar el error antes de la escritura; si falla, abortar sin escribir (patrón del fix P0). |
 | P2 | Revisado: falla cerrada / protegido / informativo | routes/admin/propuesta-designacion.js:681 | POST /aplicar-comuna-lote | comunas_chile | otro | designaciones | sí | Verificar el error antes de la escritura; si falla, abortar sin escribir (patrón del fix P0). |
-| P1 | P1 confirmado; corregido en `fix/lecturas-p1` (local, sin publicar) | routes/admin/propuesta-designacion.js:2712 | función procesarSeleccion | propuestas_designacion_detalle | null→campos vacíos | designaciones | sí | Verificar el error antes de la escritura; si falla, abortar sin escribir (patrón del fix P0). |
+| P1 | P1 confirmado; CORREGIDO, publicado en `6bc4cc8` | routes/admin/propuesta-designacion.js:2712 | función procesarSeleccion | propuestas_designacion_detalle | null→campos vacíos | designaciones | sí | Verificar el error antes de la escritura; si falla, abortar sin escribir (patrón del fix P0). |
 | P3 | Sin defecto (falso positivo: `obtenerDatos` lanza error) | routes/admin/reporte-deportivo.js:713 | GET /export | obtenerDatos | otro | reportes oficiales | no | Lectura de pantalla/reporte oficial: un error se muestra como "sin datos". Responder 500 explícito. |
 | P3 | Sin defecto (falso positivo: `obtenerDatos` lanza error) | routes/admin/reporte-deportivo.js:861 | GET /export-detalle | obtenerDatos | otro | reportes oficiales | no | Lectura de pantalla/reporte oficial: un error se muestra como "sin datos". Responder 500 explícito. |
 | P3 | Sin defecto (falso positivo: `obtenerDatos` lanza error) | routes/admin/reporte-deportivo.js:1079 | GET /export-directorio | obtenerDatos | otro | reportes oficiales | no | Lectura de pantalla/reporte oficial: un error se muestra como "sin datos". Responder 500 explícito. |
 | P3 | Sin defecto (falso positivo: `obtenerDatos` lanza error) | routes/admin/reporte-deportivo.js:1291 | GET /export-fin-semana | obtenerDatos | otro | reportes oficiales | no | Lectura de pantalla/reporte oficial: un error se muestra como "sin datos". Responder 500 explícito. |
 | P2 | Revisado: falla cerrada / protegido / informativo | routes/admin/reportes.js:247 | GET /detalle-jurado | usuarios_pagados | otro | financiero | no | Lectura de pantalla/reporte oficial: un error se muestra como "sin datos". Responder 500 explícito. |
 | P2 | Revisado: falla cerrada / protegido / informativo | routes/admin/respuestas-jurado.js:71 | función _marcarCasoResuelto | evaluacion_casos | otro | evaluaciones/notas | sí | Verificar el error antes de la escritura; si falla, abortar sin escribir (patrón del fix P0). |
-| P1 | P1 confirmado; corregido en `fix/lecturas-p1` (local, sin publicar) | routes/admin/respuestas-jurado.js:86 | función _marcarCasoResuelto | evaluacion_casos | otro | evaluaciones/notas | sí | Verificar el error antes de la escritura; si falla, abortar sin escribir (patrón del fix P0). |
+| P1 | P1 confirmado; CORREGIDO, publicado en `6bc4cc8` | routes/admin/respuestas-jurado.js:86 | función _marcarCasoResuelto | evaluacion_casos | otro | evaluaciones/notas | sí | Verificar el error antes de la escritura; si falla, abortar sin escribir (patrón del fix P0). |
 | P2 | Revisado: falla cerrada / protegido / informativo | routes/admin/respuestas-jurado.js:156 | POST /:id/decision-analista | evaluacion_casos | otro | evaluaciones/notas | sí | Verificar el error antes de la escritura; si falla, abortar sin escribir (patrón del fix P0). |
 | P2 | Revisado: falla cerrada / protegido / informativo | routes/admin/respuestas-jurado.js:163 | POST /:id/decision-analista | evaluaciones | otro | evaluaciones/notas | sí | Verificar el error antes de la escritura; si falla, abortar sin escribir (patrón del fix P0). |
 | P2 | Revisado: falla cerrada / protegido / informativo | routes/admin/respuestas-jurado.js:233 | POST /:id/decision-comite | evaluaciones | otro | evaluaciones/notas | sí | Verificar el error antes de la escritura; si falla, abortar sin escribir (patrón del fix P0). |
@@ -181,11 +183,11 @@ La columna "Prio" refleja la clasificación **después** de la revisión manual 
 | P2 | Revisado: falla cerrada / protegido / informativo | routes/usuario/evaluaciones.js:501 | POST /:id/casos/:casoId/responder | evaluacion_ciclos | null→campos vacíos | evaluaciones/notas | sí | Verificar el error antes de la escritura; si falla, abortar sin escribir (patrón del fix P0). |
 | P2 | Revisado: falla cerrada / protegido / informativo | routes/usuario/evaluaciones.js:542 | POST /:id/casos/:casoId/responder | evaluacion_respuestas_jurado | otro | evaluaciones/notas | sí | Verificar el error antes de la escritura; si falla, abortar sin escribir (patrón del fix P0). |
 | P2 | Revisado: falla cerrada / protegido / informativo | services/evaluacionCreacion.js:64 | función crearEvaluacion | evaluaciones | otro | evaluaciones/notas | sí | Verificar el error antes de la escritura; si falla, abortar sin escribir (patrón del fix P0). |
-| P1 | P1 confirmado; corregido en `fix/lecturas-p1` (local, sin publicar) | services/exportacion.js:235 | función exportarBonos | ? | null→lista vacía | financiero | no | Lectura de pantalla/reporte oficial: un error se muestra como "sin datos". Responder 500 explícito. |
-| P1 | P1 confirmado; corregido en `fix/lecturas-p1` (local, sin publicar) | services/exportacion.js:287 | función exportarPendientes | importaciones_pendientes | null→lista vacía | financiero | no | Lectura de pantalla/reporte oficial: un error se muestra como "sin datos". Responder 500 explícito. |
+| P1 | P1 confirmado; CORREGIDO, publicado en `6bc4cc8` | services/exportacion.js:235 | función exportarBonos | ? | null→lista vacía | financiero | no | Lectura de pantalla/reporte oficial: un error se muestra como "sin datos". Responder 500 explícito. |
+| P1 | P1 confirmado; CORREGIDO, publicado en `6bc4cc8` | services/exportacion.js:287 | función exportarPendientes | importaciones_pendientes | null→lista vacía | financiero | no | Lectura de pantalla/reporte oficial: un error se muestra como "sin datos". Responder 500 explícito. |
 | P2 | Revisado: falla cerrada / protegido / informativo | services/publicacion.js:54 | función intentarAutoPublicar | evaluaciones | otro | evaluaciones/notas | sí | Verificar el error antes de la escritura; si falla, abortar sin escribir (patrón del fix P0). |
 | P2 | Revisado: falla cerrada / protegido / informativo | services/publicacion.js:74 | función intentarAutoPublicar | evaluacion_ciclos | otro | evaluaciones/notas | sí | Verificar el error antes de la escritura; si falla, abortar sin escribir (patrón del fix P0). |
-| P1 | P1 confirmado; corregido en `fix/lecturas-p1` (local, sin publicar) | services/publicacion.js:162 | función continuarTrasDecisionComision | evaluacion_casos | otro | evaluaciones/notas | sí | Verificar el error antes de la escritura; si falla, abortar sin escribir (patrón del fix P0). |
+| P1 | P1 confirmado; CORREGIDO, publicado en `6bc4cc8` | services/publicacion.js:162 | función continuarTrasDecisionComision | evaluacion_casos | otro | evaluaciones/notas | sí | Verificar el error antes de la escritura; si falla, abortar sin escribir (patrón del fix P0). |
 | P2 | Revisado: falla cerrada / protegido / informativo | services/publicacion.js:179 | función continuarTrasDecisionComision | evaluaciones | otro | evaluaciones/notas | sí | Verificar el error antes de la escritura; si falla, abortar sin escribir (patrón del fix P0). |
 | P2 | Falla cerrada | routes/admin/adjuntos.js:110 | GET /:id/url | rodeo_adjuntos | null→404 | complementario | no | Distinguir error de "no existe": responder 500 con el mensaje real en vez de 404/403. |
 | P2 | Falla cerrada | routes/admin/adjuntos.js:337 | DELETE /:id | rodeo_adjuntos | null→404 | complementario | sí | Distinguir error de "no existe": responder 500 con el mensaje real en vez de 404/403. |

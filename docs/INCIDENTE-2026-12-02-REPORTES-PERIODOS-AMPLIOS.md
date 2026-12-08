@@ -427,16 +427,96 @@ Pruebas locales con datos sintéticos de 5.000 rodeos y latencia simulada de 15 
   - `reportes/detalle-asociacion` con asociación;
   - `exportacion/agregado` con los 3 tipos.
 
-## Hallazgos posteriores (2026-12-08), corregidos localmente **sin publicar**
-La revisión manual de las 68 lecturas P1 y de 16 lecturas `{ count }` que el inventario no detectaba encontró **4 defectos P0 nuevos**:
+## Hotfix P0 adicional (`0f5539f`, publicado 2026-12-08)
+La revisión manual de las 68 lecturas P1 y de 16 lecturas `{ count }` que el inventario no detectaba encontró **4 defectos P0 nuevos**. Ahora, en cada caso, la operación se detiene **antes de escribir**:
 
-- cierre de ciclo en modo apelación;
-- sincronización previa a publicar;
-- bono duplicado desde administración;
-- borrado en cascada de intentos de capacitación.
+- **Cerrar ciclo en modo apelación:** sin jurados o respuestas leídos, los casos se resolvían como "aceptados" ignorando rechazos reales.
+- **Aprobar evaluación:** sin respuestas leídas, la sincronización resolvía casos como "confirmados" ignorando las decisiones del analista.
+- **Km desde administración:** se creaba un segundo bono.
+- **Quitar asignación de capacitación:** se borraban **en cascada** los intentos de prueba.
 
-También encontró P1 confirmados. Detalle en `docs/INVENTARIO-LECTURAS-SIN-VERIFICACION-2026-12-07.md`.
+**Escrituras intermedias:** si falla una en el cierre de ciclo o en la sincronización previa a aprobar, no se cierra el ciclo ni se publica.
+- **No hay atomicidad:** cada escritura es una transacción independiente.
+- **Si falla a mitad:** las escrituras ya hechas quedan correctas y el proceso se puede reintentar.
 
-- **Hotfix P0 adicional:** rama `fix/lecturas-p0-adicionales`, local, **pendiente de autorización**. 11 pruebas (6 fallan con el código anterior); suite 232/232.
-- **Correcciones P1:** rama `fix/lecturas-p1`, local, **pendiente de autorización**. 20 pruebas (15 fallan con el código anterior); suite 235/235.
-- Ambas ramas son compatibles entre sí: el parche del hotfix se aplica sin conflictos sobre la de P1.
+**Pruebas y deploy**
+- 15 pruebas (10 fallan con el código anterior). Suite: 235/235.
+- Render desplegó el 2026-12-08 a las 12:49:41 UTC.
+
+**Bonos con solicitudes simultáneas:** el riesgo **no está cubierto**. Dos solicitudes al mismo tiempo pueden crear dos bonos porque la base no tiene restricción única. La migración propuesta (índice único parcial) está en `docs/PROPUESTA-INDICES-RPC-2026-12-07.md` y **requiere autorización**.
+
+## Correcciones P1 (`6bc4cc8`, publicado 2026-12-08)
+Integradas sobre `0f5539f` sin conflictos; todas las verificaciones P0 se conservan.
+
+- **Ciclos:**
+  - no se cierran sin haber leído derivados, casos visibles, totales y pendientes del analista;
+  - no se abren sin la configuración de plazos ("sin configuración activa" se comporta igual que antes).
+- **Cerrar el ciclo cuando no quedan casos (5 lugares):** solo si la lectura fue exitosa.
+- **Autopublicación:** un conteo fallido nunca se toma como 0.
+- **Decisión del comité:** no devuelve la evaluación a "en proceso" sin contar los derivados.
+- **Eliminación definitiva (reclasificada a P0):**
+  - un paso fallido borraba la auditoría y los comentarios de una evaluación que seguía existiendo;
+  - ahora se verifica cada borrado, se detiene en el paso fallido y **nunca informa éxito**;
+  - es repetible.
+- **Propuestas:** no se sobrescribe `metricas_json` de una fila sin haberla leído.
+- **Excel de bonos y de pendientes:** completos (paginados, sin corte en 1.000) o error.
+
+Sin cambios en reglas de negocio, plazos, fórmulas ni permisos.
+
+**Pruebas y deploy**
+- 25 pruebas (19 fallan con el código anterior). Suite: 236/236 suites, 5.242 pruebas.
+- Render desplegó el 2026-12-08 a las 12:57:12 UTC.
+
+## Revisión del impacto histórico (2026-12-08, solo lectura en producción)
+
+### Evaluaciones
+- **Las 24 abiertas en modo apelación** son **borradores** del 24 y 25 de abril de 2026, sin casos y sin ciclos cerrados. Nunca pasaron por los flujos defectuosos.
+- **Cierre de ciclo en modo apelación.**
+  - **Huella buscada:** casos resueltos con rechazos que el analista nunca revisó, o casos "aceptados" sin ningún registro de respuesta.
+  - **Resultado:** ninguno. Los 36 casos resueltos en modo apelación tienen registros de respuesta. Los 22 casos "aceptado" o "incompleto" no tienen rechazos, y los 10 casos resueltos "sin descuento" son informativos.
+- **Sincronización antes de aprobar y "finalizar".**
+  - **Huella buscada:** resoluciones contradictorias con las decisiones registradas sobre los rechazos.
+  - **Resultado:** los 14 casos resueltos con rechazos son **coherentes**. En todos, el analista rechazó la apelación con descuento final 1 y la resolución es "interpretativa_confirmada", en 7 evaluaciones publicadas.
+- **Modo descuento automático:** no tiene respuestas de jurados, así que los defectos de lectura de respuestas no le aplican.
+
+### Bonos
+- Hay 4 designaciones con 2 bonos. En todas, uno es `desvinculado_por_cambio_designacion` (el titular anterior de un reemplazo) y el otro es el vigente: es legítimo.
+- **No hay designaciones con más de un bono activo.**
+
+### Capacitación
+- Las eliminaciones de asignaciones de capacitación **no se auditan**: no hay registros en `auditoria`.
+- Según las estadísticas de la base (~252 días) se borraron 370 asignaciones, 347 intentos y 20.059 respuestas.
+- En el mismo período se borraron 5 pruebas, 334 personas y 139 preguntas. Todas arrastran asignaciones, intentos o respuestas **en cascada** de forma legítima.
+- **Limitación:** el defecto solo actuaba si fallaba la consulta de conteo y no deja huella consultable. No hay evidencia suficiente para atribuir ni para descartar que se perdiera algún intento por esta causa.
+
+### Conclusión
+- No se detectaron registros afectados en evaluaciones ni en bonos.
+- En capacitación, la ausencia de auditoría impide concluir.
+- No se modificó ningún dato.
+
+## Validación final (2026-12-08, `origin/main` = `6bc4cc8`)
+- **Commits incluidos:** los 13 del plan (`958b2b7` … `6bc4cc8`).
+- **Sin cambios desde `85391e4`:** `calculo.js`, el motor de propuestas y `database/`. No se aplicaron migraciones.
+- **Pruebas automatizadas:** 236/236 suites, 5.242 pruebas.
+- **Auditoría** (ejecución local contra producción, solo lectura): 47 endpoints con 200, sin errores ni URL de más de 15 KB.
+- **Exactitud financiera** (local contra producción, versión base e inmediatamente la definitiva): las planillas de abril, mayo, septiembre, octubre, noviembre y diciembre de 2026 dan huellas MD5 **idénticas**, las mismas de toda la etapa. Tiempos de 2,8 a 4,0 s, frente a 26–38 s antes.
+- **Release 5:** las optimizaciones se mantienen (Historial 1,6 s; Análisis de Casos 1,3–3,4 s).
+  - Los módulos cuya huella cambió durante el día (Reporte Deportivo export, Desempeño, Matriz, Rodeos) se repitieron alternando versiones y dieron huellas **idénticas**. Los cambios se deben a datos nuevos de producción.
+- **Render** (verificación directa): cada deploy se confirmó con el encabezado `Last-Modified`, `/api/health` y el `api.js` servido.
+- **Sin sesión real:** las respuestas 401 no son prueba funcional. La validación funcional queda en `docs/CHECKLIST-VALIDACION-FUNCIONAL-2026-12-08.md`.
+
+## Riesgos residuales y mantenimiento progresivo
+- **Lecturas sin verificación de error:** 259 P2 y 38 P3 de tipo `{ data }`, y 10 P2 de tipo `{ count }`. Inventariadas, sin refactorización masiva.
+- **Concurrencia:** el tope global de 24 se aplica a las lecturas en paralelo del Release 5. **No todas las consultas del servidor están limitadas a 24.**
+  - Rodeos y Análisis de Casos conservan paralelismo propio, anterior al Release 5 (`Promise.all`), que no pasa por el tope (hasta 140 consultas en curso con 20 peticiones simultáneas en pruebas locales).
+  - No hay evidencia de saturación real. Se incorporará gradualmente al tope.
+- **Bonos simultáneos:** posibles hasta aplicar el índice único parcial, que requiere autorización.
+- **Filtro de temporada inválido:** responde 500 en lugar de 400.
+- **Índice `auditoria (tabla, registro_id)`:** evaluación futura.
+- **RPC de solo lectura** para reportes que requieran consistencia transaccional: propuesta, no autorizada.
+- **Capacitación:** las eliminaciones no se auditan; se recomienda registrarlas.
+- **Pendientes, sin implementar:** diagnóstico financiero (retención única sin historial y redondeo por fila frente a por persona) y módulo de liquidaciones mensuales.
+
+## Estado del plan
+- La **implementación técnica** del plan de estabilización está **finalizada**: todos los P0 y P1 confirmados están corregidos y publicados, y no quedan defectos críticos confirmados sin corregir.
+- El **cierre funcional** queda pendiente de las pruebas desde los portales reales (checklist).
