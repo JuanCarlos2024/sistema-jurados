@@ -23,8 +23,8 @@ El volumen crece cada temporada. Una consulta que hoy funciona con un mes de dat
 - `.limit(N)` no es paginación: la API igual corta en 1000.
 
 ### 3. Manejo explícito de errores
-- Verificar cada `{ data, error }`. Patrones prohibidos:
-  - `const { data } = await supabase…` sin revisar `error`;
+- Verificar cada `{ data, error }` y cada `{ count, error }`. Patrones prohibidos:
+  - `const { data } = await supabase…` o `const { count } = await supabase…` sin revisar `error` (un conteo fallido es `undefined`, y `undefined > 0` es falso);
   - `(data || [])` como única defensa;
   - `try/catch` que registra el error y continúa.
 - Distinguir siempre la **ausencia real** de datos (sin fila → `null`, `.maybeSingle()`) del **error técnico** (se propaga). Un error nunca se presenta como "no encontrado" (404) ni como "sin permiso" (403).
@@ -75,6 +75,38 @@ El volumen crece cada temporada. Una consulta que hoy funciona con un mes de dat
   - una respuesta ausente se rotula "Sin respuesta" y nunca se interpreta como "No" ni como cero.
 - No se descarta información ni se decide automáticamente cuál registro tiene razón. Los resaltados y agregados usan "algún registro informó…", de modo que ningún caso queda excluido en silencio.
 - Una regla de agregación nueva sobre datos discrepantes requiere decisión de negocio explícita.
+
+## Operaciones críticas, concurrencia y reglas financieras
+
+### 13. Detener las operaciones críticas cuando falla una validación previa
+- Una operación que escribe (designar, reemplazar, resolver casos, cerrar ciclos, publicar, crear bonos, importar, borrar) se **detiene sin escribir** si falla cualquier lectura que la valida.
+- Un error técnico nunca se convierte en "no existe", "sin conflicto", "sin pendientes" ni "0". No se escribe nada a partir de una consulta fallida.
+- Las lecturas que validan se hacen **antes** de la primera escritura. Si una operación de varias escrituras se interrumpe, debe poder repetirse con seguridad, y el usuario debe saberlo.
+- Antes de un borrado, se revisan las reglas `ON DELETE` (`CASCADE`) de las tablas hijas.
+- Los mensajes al navegador son comprensibles y **no** incluyen el error técnico (`err.message`, nombres de tablas, consultas, infraestructura). El detalle va al log del servidor.
+- Las pruebas inyectan el fallo en esa lectura y verifican: error, **ninguna** escritura, mensaje sin detalle técnico. Un control demuestra que la operación legítima sigue funcionando y que una lectura exitosa sin filas se distingue de una fallida.
+
+### 14. Concurrencia acotada
+- Las lecturas en paralelo usan `mapConcurrente` o la opción `concurrencia` de `seleccionarPorLotes`. Nunca se lanza `Promise.all` sobre una lista que crece con los datos.
+- Cada uso declara un límite **por petición**, y además rige el tope **global** del proceso (`LIMITE_GLOBAL_CONSULTAS_PARALELAS`). Antes de aumentar un límite se evalúa el impacto **acumulado** de varias peticiones simultáneas y del paralelismo anidado.
+- Ante un error, el resultado es todo o nada. Las tareas en curso terminan y sus resultados se descartan; nunca se entrega un parcial.
+
+### 15. Optimizar sin cambiar resultados
+- Toda optimización se compara contra la versión anterior **con las mismas entradas**: huellas MD5 del contenido, filas, totales y promedios. Se ejecuta una versión inmediatamente después de la otra.
+- Las fechas de generación se excluyen de la comparación. Las diferencias por modificaciones concurrentes de producción se documentan y se verifican repitiendo con entradas equivalentes.
+- No se aceptan mejoras de rendimiento obtenidas omitiendo registros o reduciendo validaciones.
+
+### 16. Una sola fuente de verdad para las reglas financieras
+- El cálculo oficial de pagos (`calculo.js`) es la única fuente de verdad. No se duplican tarifas, retenciones, redondeos ni reglas de inclusión en SQL, funciones de base de datos ni frontend.
+- Los reportes pueden sumar montos ya calculados y congelados, pero nunca recalcularlos con otra implementación.
+
+### 17. Distinguir el tipo de verificación
+- Los informes distinguen siempre entre:
+  - pruebas automatizadas;
+  - ejecuciones locales contra producción (solo lectura);
+  - verificación del deploy (versión servida, salud);
+  - pruebas con sesión real.
+- Una respuesta 401 sin sesión solo demuestra que la ruta existe y está protegida, **no** que la funcionalidad publicada opera correctamente.
 
 ## Operación
 - Las migraciones SQL no se aplican sin autorización explícita.

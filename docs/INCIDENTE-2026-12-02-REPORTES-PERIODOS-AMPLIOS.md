@@ -197,7 +197,7 @@ Causas raíz (códigos usados en la tabla):
   - La planilla redondea la retención por fila, mientras que el cálculo oficial por persona redondea sobre el bruto agregado. Puede haber diferencias de pesos entre ambos.
   - Siguen vigentes los riesgos ya descritos: el monto de `aprobado_auto` y la recuperación `monto_aprobado || monto_solicitado`.
 
-## Release 3 — Integridad administrativa (local, **sin commit**; pendiente de autorización)
+## Release 3 — Integridad administrativa (`6744f39`, publicado 2026-12-07)
 - **Causa común:** C1 (`.in()` de cientos de IDs), C3 (lecturas sin paginar) y C4 (errores ignorados) en exportaciones y en el dashboard.
 - **Cambios:**
   - `services/reportesEvaluacionTecnicaExport.js` (nuevo): carga completa de los CSV de Evaluaciones y Jurados.
@@ -226,8 +226,8 @@ Causas raíz (códigos usados en la tabla):
 ## Diagnóstico financiero complementario
 Propuesta en `docs/PROPUESTA-DIAGNOSTICO-FINANCIERO-2026-12-07.md` (no implementada): historial de porcentajes de retención con vigencia, registro de liquidaciones congeladas, unificación del redondeo y advertencias al generar planillas.
 
-## Release 4 — Corrección preventiva y paginación (local, **sin commit**; pendiente de autorización)
-Worktree `.claude/worktrees/release4`, rama `fix/release4-paginacion-preventiva`, desde `6744f39`.
+## Release 4 — Corrección preventiva y paginación (`85391e4`, publicado 2026-12-07)
+Desde `6744f39`. Deploy en Render 2026-12-07 22:56 UTC. Validación final: 170/170 comprobaciones financieras contra SQL en 10 combinaciones de filtros; 8 combinaciones × 45 endpoints sin fallas reales. Suite: 229/229 suites, 5.147 pruebas.
 
 ### Cambios
 - **Listado de Rodeos** (`routes/admin/rodeos.js`, `services/rodeosListado.js`):
@@ -303,3 +303,140 @@ Worktree `.claude/worktrees/release4`, rama `fix/release4-paginacion-preventiva`
      - Prueba: `frontend/js/evaluacionReportes.test.js` (falla con las páginas anteriores).
    - **Mejora menor registrada:** en Rodeos, un `temporada` que no es UUID responde 500 explícito; debería responder 400. La interfaz siempre envía el UUID.
 - **Diagnóstico financiero:** se mantiene como propuesta independiente (`docs/PROPUESTA-DIAGNOSTICO-FINANCIERO-2026-12-07.md`). Se registraron $25 adicionales en el cálculo por designación y $40 menos en el cálculo por persona y período, entre abril y noviembre de 2026; son diferencias de cálculo, no diferencias de pagos realizados. Metodología de referencia aprobada: retención por persona y mes. **Sin cambios autorizados.**
+
+## Lecturas críticas P0 (`7132de5`, publicado 2026-12-08)
+
+### Qué cambia
+Había **14 lecturas en 8 flujos** cuyo error se ignoraba antes de una escritura. Un fallo de consulta se interpretaba como "no existe" o "sin conflicto", y la operación seguía. Ahora la operación se detiene **sin escribir** y el usuario recibe un mensaje comprensible; el detalle técnico queda solo en el log del servidor.
+
+Flujos corregidos:
+- creación manual de designaciones (disponibilidad y cruce de fechas);
+- resolución de pendientes de importación (rodeo duplicado y designación sin marcar);
+- finalizar evaluación (casos, respuestas y descuentos; antes podía resolver todo como "sin descuento");
+- bono duplicado y cambio de kilómetros en el Portal del Jurado;
+- búsqueda de rodeo existente en la importación;
+- Delegado Rentado vigente en el portal institucional.
+
+### Pruebas
+- 19 pruebas con fallos inyectados (incluidas 2 en las pruebas de rodeos institucionales) y controles de "lectura exitosa sin filas" frente a "lectura fallida".
+- La importación tiene una prueba estructural: probarla en ejecución requiere un archivo Excel completo.
+- Suite: 231/231 suites.
+
+### Escritura parcial documentada
+En "finalizar", si falla la actualización de un caso a mitad del proceso:
+- los casos ya actualizados quedan resueltos con su resolución correcta;
+- la evaluación no se cierra;
+- el reintento completa el resto.
+
+### Verificación del deploy
+- Render desplegó los archivos el 2026-12-08 a las 04:03:00 UTC (encabezado `Last-Modified`).
+- `/api/health` responde ok y `api.js` coincide con el commit.
+- Las rutas responden 401 sin sesión, lo que **no** demuestra que el cambio funcione. Falta una prueba con sesión real.
+
+## Release 5 — Rendimiento (`6ec7d3e`, publicado 2026-12-08)
+Integrado sobre `7132de5` en un worktree nuevo, aplicando el parche **sin conflictos**. Los archivos P0 quedaron idénticos, y en `evaluaciones.js` solo cambia la lectura por lotes. Render desplegó a las 04:38:53 UTC.
+
+### Diagnóstico
+- El tiempo en la base es de milisegundos (EXPLAIN: auditoría de 150 designaciones en 2 ms; resumen mensual de una persona en 0,8 ms).
+- El costo estaba en los **viajes de red en secuencia** (~156 ms cada uno, medido localmente) y en el **volumen transferido**, no en la falta de índices.
+
+### Cambios
+Sin cambios de reglas ni de consultas de datos.
+
+- **`consultaPorLotes.js`:**
+  - `mapConcurrente(items, limite, fn)` conserva el orden de entrada y es todo o nada: ante un error no inicia trabajo nuevo, las tareas en curso terminan y sus resultados se descartan.
+  - `seleccionarPorLotes` acepta `concurrencia` (por defecto 1, el comportamiento anterior).
+- **Tope global por proceso:** `LIMITE_GLOBAL_CONSULTAS_PARALELAS`, 24 por defecto.
+  - Acota la concurrencia **acumulada** de varias peticiones, con cola FIFO.
+  - Solo aplica a lecturas en paralelo; las secuenciales no esperan cupo.
+  - El paralelismo anidado no vuelve a pedir cupo (`AsyncLocalStorage`), así que no puede bloquearse.
+  - El cupo se libera siempre.
+- **Planilla:** hasta 12 personas en paralelo con la **misma** función oficial `calcularResumenMensual` (`calculo.js` sin cambios). Las filas salen en el mismo orden.
+- **Historial de Designaciones:**
+  - 3 etapas de red en vez de 5;
+  - de `explicacion_json` y `metricas_json` se leen solo los subcampos usados, reconstruyendo la misma forma de objeto (1,3 MB → ~90 KB por temporada);
+  - la auditoría se lee en lotes de 75 IDs, con 8 en paralelo.
+- **4 lotes en paralelo:** Reporte Deportivo, Análisis de Casos, Evaluación de Desempeño, Matriz, Rodeos, Reportes y exportaciones de Evaluación Técnica.
+
+### Exactitud y rendimiento
+Ejecución local contra producción, solo lectura. Para cada caso se ejecutó la versión publicada `85391e4` e inmediatamente la integrada, con las mismas entradas. Una medición en frío y dos en caliente; tiempos en ms.
+
+| Caso | Antes (frío / caliente, ms) | Release 5 (frío / caliente, ms) | Mejora | Consultas antes → R5 | Resultado |
+|---|---|---|---|---|---|
+| planilla · 2026-04 | 29519 / 26666 | 4332 / 3315 | 88 % | 162 → 162 | idéntico (MD5) |
+| planilla · 2026-05 | 21914 / 22076 | 3650 / 2757 | 88 % | 138 → 138 | idéntico (MD5) |
+| planilla · 2026-09 | 27361 / 27186 | 3982 / 3220 | 88 % | 174 → 174 | idéntico (MD5) |
+| planilla · 2026-10 | 32017 / 31417 | 4207 / 3496 | 89 % | 195 → 195 | idéntico (MD5) |
+| planilla · 2026-11 | 36064 / 35498 | 4040 / 3703 | 90 % | 195 → 195 | idéntico (MD5) |
+| planilla · 2026-12 | 24327 / 23973 | 3218 / 2935 | 88 % | 150 → 150 | idéntico (MD5) |
+| historial · exportar | 6264 / 5781 | 2991 / 2467 | 57 % | 27 → 36 | idéntico salvo hora de generación (fila a fila) |
+| historial · temporada | 6938 / 5222 | 2558 / 1654 | 68 % | 27 → 36 | idéntico (MD5) |
+| casos · buscar | 1913 / 1236 | 2453 / 1258 | sin cambio (-2 %) | 14 → 14 | idéntico (MD5) |
+| casos · exportar | 7400 / 5904 | 3386 / 2556 | 57 % | 40 → 40 | idéntico (MD5) |
+| casos · fechas | 2022 / 1293 | 2240 / 1326 | sin cambio (-3 %) | 12 → 12 | idéntico (MD5) |
+| casos · resp_con | 8649 / 7028 | 3240 / 2473 | 65 % | 40 → 40 | idéntico (MD5) |
+| casos · resp_sin | 8020 / 8240 | 3560 / 2472 | 70 % | 40 → 40 | idéntico (MD5) |
+| deportivo · detalle | 10664 / 10414 | 5910 / 5555 | 47 % | 49 → 49 | idéntico (MD5) |
+| deportivo · directorio | 7818 / 6142 | 3666 / 3366 | 45 % | 37 → 37 | idéntico (MD5) |
+| deportivo · export | 8293 / 7843 | 4005 / 3620 | 54 % | 37 → 37 | idéntico (MD5) |
+| deportivo · finde | 13448 / 13088 | 6050 / 5343 | 59 % | 52 → 52 | idéntico (MD5) |
+| desempeno · anio | 5828 / 5129 | 2127 / 1803 | 65 % | 20 → 20 | idéntico (MD5) |
+| matriz · anio | 4873 / 2842 | 1722 / 1067 | 62 % | 10 → 10 | idéntico (MD5) |
+| dashboard · desempeno | 2242 / 1976 | 3343 / 1720 | 13 % | 7 → 7 | idéntico (MD5) |
+| rodeos · contadores | 4130 / 3111 | 1691 / 1298 | 58 % | 53 → 53 | idéntico (MD5) |
+| rodeos · export | 3772 / 2481 | 1798 / 1368 | 45 % | 61 → 61 | idéntico (MD5) |
+| reportes · por-jurado | 2352 / 2461 | 1433 / 1448 | 41 % | 6 → 6 | idéntico (MD5) |
+| reportes · resumen | 2382 / 2038 | 2310 / 2006 | sin cambio (2 %) | 6 → 6 | idéntico (MD5) |
+| informe · datos | 6630 / 5559 | 7005 / 6655 | ruido (ver nota) | 51 → 51 | código idéntico; cambia por la marca de tiempo |
+
+- **Planilla:** abril, mayo, septiembre, octubre, noviembre y diciembre son **idénticos** (MD5 del contenido de cada celda). Eso incluye filas, montos, pagos base, bonos, retenciones, líquidos, categorías históricas, reglas de inclusión y las 14 designaciones de las 7 personas recuperadas.
+- **Exportación del Historial:** 3.813 filas idénticas, salvo la línea "Generado: <hora>" de cada hoja.
+- **Informe de Gestión:** no usa ningún archivo modificado. Su huella cambia entre ejecuciones de una misma versión por la marca de tiempo. El −20 % de esa corrida es ruido de red: al repetirlo alternando versiones, ambas dieron ~5,4 s.
+- **Reportes "resumen":** el −11 % informado antes no se reproduce con mediciones alternadas (2,0 s en ambas). Era ruido y el módulo se mantiene.
+- **Objetivos:**
+
+  | Pantalla | Objetivo | Resultado (caliente) |
+  |---|---|---|
+  | Planilla | < 5 s | 2,9–3,7 s, **cumplido** |
+  | Historial en pantalla | < 2 s | 1,65 s, **cumplido** |
+  | Exportación del Historial | — | 2,5 s |
+  | Análisis de Casos | < 4 s | 2,5–2,6 s, **cumplido** |
+
+- **Medición:** los tiempos son locales contra producción. En Render los determina la latencia Render → Supabase, que no se midió con una sesión real.
+
+### Concurrencia
+Pruebas locales con datos sintéticos de 5.000 rodeos y latencia simulada de 15 ms. Sin pruebas de estrés sobre Supabase ni Render.
+
+| Escenario | 1 | 5 | 10 | 20 peticiones simultáneas |
+|---|---|---|---|---|
+| Reporte por asociación: tiempo total | 0,7 s | 1,1 s | 2,2 s | 4,1 s |
+| Consultas en curso (máximo) | 4 | 20 | 28 | 38 |
+| Uso del tope global (máximo) | 4 | 20 | 24 | 24 |
+| Heap adicional (pico) | 53 MB | 61 MB | 85 MB | 102 MB |
+
+- **Sin el tope global:** 20 peticiones habrían tenido hasta 80 lecturas por lotes en curso en el reporte por asociación, y hasta unas 500 en el Historial.
+- **Resultados:** idénticos a los de una petición aislada en los 4 escenarios (reporte por asociación, bonos por persona, Rodeos y Análisis de Casos) y en todos los niveles.
+- **Fallo intermedio:** con un fallo en una de 20 peticiones simultáneas, solo esa responde 500; las otras 19 son exactas y el cupo queda libre.
+- **Paralelismo previo al Release 5:** Rodeos y Análisis de Casos ya tenían paralelismo propio (`Promise.all` de lecturas secuenciales, por ejemplo 7 consultas por petición en Análisis de Casos) que **no pasa por el tope**. Con 20 peticiones llega a 140 consultas en curso. No es un cambio del Release 5; queda registrado como riesgo de mantenimiento.
+- **Capacidad de Render:** el plan y la memoria disponibles no se midieron, así que esto es una estimación. El pico de heap observado (~100 MB con 20 reportes simultáneos sobre un volumen 10 veces mayor al actual) está dentro de lo que suele ofrecer una instancia de 512 MB. El riesgo de memoria mayor está en exportaciones grandes simultáneas (Historial, Reporte Deportivo de detalle), que ya existía antes del Release 5.
+
+### Pruebas y auditoría
+- **Suite de la versión integrada:** 234/234 suites, 5.202 pruebas. Incluye P0, Release 5, concurrencia, crecimiento con 1.000, 5.000 y 10.000 rodeos, fallos intermedios y exactitud de reportes.
+- **Auditoría de endpoints:** 47 endpoints con 200 en la versión publicada y en la integrada, sin errores ni URL de más de 15 KB. Incluye los que antes no se evaluaban:
+  - `evaluacion-desempeno/excel` (la ruta `/exportar` no existe);
+  - `reportes/detalle-asociacion` con asociación;
+  - `exportacion/agregado` con los 3 tipos.
+
+## Hallazgos posteriores (2026-12-08), corregidos localmente **sin publicar**
+La revisión manual de las 68 lecturas P1 y de 16 lecturas `{ count }` que el inventario no detectaba encontró **4 defectos P0 nuevos**:
+
+- cierre de ciclo en modo apelación;
+- sincronización previa a publicar;
+- bono duplicado desde administración;
+- borrado en cascada de intentos de capacitación.
+
+También encontró P1 confirmados. Detalle en `docs/INVENTARIO-LECTURAS-SIN-VERIFICACION-2026-12-07.md`.
+
+- **Hotfix P0 adicional:** rama `fix/lecturas-p0-adicionales`, local, **pendiente de autorización**. 11 pruebas (6 fallan con el código anterior); suite 232/232.
+- **Correcciones P1:** rama `fix/lecturas-p1`, local, **pendiente de autorización**. 20 pruebas (15 fallan con el código anterior); suite 235/235.
+- Ambas ramas son compatibles entre sí: el parche del hotfix se aplica sin conflictos sobre la de P1.
