@@ -58,7 +58,9 @@ async function resolverTemporada(db, hasta) {
         .lte('fecha_inicio', hasta).gte('fecha_fin', hasta).limit(1);
     if (error) throw new Error(error.message);
     if (data && data[0]) return { ...data[0], fuente: 'temporadas (contiene la fecha hasta)' };
-    const { data: act } = await db.from('temporadas').select('id, nombre, fecha_inicio, fecha_fin, activa').eq('activa', true).limit(1);
+    // Un error técnico se propaga: nunca se confunde con "sin temporada activa".
+    const { data: act, error: errorActiva } = await db.from('temporadas').select('id, nombre, fecha_inicio, fecha_fin, activa').eq('activa', true).limit(1);
+    if (errorActiva) throw new Error(errorActiva.message);
     if (act && act[0]) return { ...act[0], fuente: 'temporadas (activa)' };
     return null;
 }
