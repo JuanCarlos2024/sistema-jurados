@@ -40,19 +40,20 @@ beforeEach(() => {
         asignaciones: { data: [], error: null },
         cartillas_jurado: { data: [], error: null },
         temporadas: { data: [{ id: 'T1', nombre: '2026-2027', fecha_inicio: '2026-04-01', fecha_fin: '2027-03-31', activa: true }], error: null },
+        // `id` (PK real de ambas tablas): la lectura pagina de forma determinista por id (CLAUDE.md §2).
         historico_colleras_medicion: {
             data: [
-                { temporada: '2025-2026', fecha_medicion: F.addDays(FECHA_OBJETIVO_HIST, -14), total_colleras: 20, fecha_confirmada: true },
-                { temporada: '2025-2026', fecha_medicion: F.addDays(FECHA_OBJETIVO_HIST, -7), total_colleras: 28, fecha_confirmada: true },
-                { temporada: '2025-2026', fecha_medicion: FECHA_OBJETIVO_HIST, total_colleras: 34, fecha_confirmada: true },
+                { id: 'h1', temporada: '2025-2026', fecha_medicion: F.addDays(FECHA_OBJETIVO_HIST, -14), total_colleras: 20, fecha_confirmada: true },
+                { id: 'h2', temporada: '2025-2026', fecha_medicion: F.addDays(FECHA_OBJETIVO_HIST, -7), total_colleras: 28, fecha_confirmada: true },
+                { id: 'h3', temporada: '2025-2026', fecha_medicion: FECHA_OBJETIVO_HIST, total_colleras: 34, fecha_confirmada: true },
                 // Otra temporada, mucho más antigua: NO debe aparecer en la comparativa (solo actual vs 2025-2026)
-                { temporada: '2000-2001', fecha_medicion: F.addDays(FECHA_OBJETIVO_HIST, -14), total_colleras: 999, fecha_confirmada: true }
+                { id: 'h4', temporada: '2000-2001', fecha_medicion: F.addDays(FECHA_OBJETIVO_HIST, -14), total_colleras: 999, fecha_confirmada: true }
             ], error: null
         },
         colleras_completas_snapshots: {
             data: [
-                { fecha_snapshot: F.addDays(HOY, -18) + 'T15:00:00Z', total_colleras: 25 },
-                { fecha_snapshot: F.addDays(HOY, -10) + 'T15:00:00Z', total_colleras: 33 }
+                { id: 's1', fecha_snapshot: F.addDays(HOY, -18) + 'T15:00:00Z', total_colleras: 25 },
+                { id: 's2', fecha_snapshot: F.addDays(HOY, -10) + 'T15:00:00Z', total_colleras: 33 }
             ], error: null
         }
     };
@@ -103,22 +104,30 @@ function textoCompletoHoja(ws) {
 }
 
 describe('FASE 2.6 — bloque comparativo numérico', () => {
-    test('B/D: temporada actual, anterior, diferencia y variación, en texto, sin la tabla de detalle', async () => {
+    test('B/D: temporada actual, anterior, diferencia y variación (numéricas) y fecha efectiva de cada medición, sin la tabla de detalle', async () => {
         const { wb } = await cargar('/export-fin-semana', 'Colleras completas');
         const ws2 = wb.getWorksheet('Colleras completas');
-        const filaComp = buscarFilaConValor(ws2, 1, `COMPARATIVA COLLERAS COMPLETAS AL ${fmtFecha(HOY)}`);
+        const filaComp = buscarFilaConValor(ws2, 1, 'COMPARATIVA ENTRE TEMPORADAS (A FECHA EQUIVALENTE)');
         expect(filaComp).toBeGreaterThan(0);
-        expect(ws2.getCell(filaComp + 1, 1).value).toBe('Temporada actual (2026-2027):');
-        expect(ws2.getCell(filaComp + 1, 2).value).toBe(41);
-        expect(ws2.getCell(filaComp + 2, 1).value).toBe('Temporada anterior (2025-2026, fecha equivalente):');
-        expect(ws2.getCell(filaComp + 2, 2).value).toBe(34);   // medición exactamente en la fecha equivalente
-        expect(ws2.getCell(filaComp + 3, 1).value).toBe('Diferencia:');
-        expect(ws2.getCell(filaComp + 3, 2).value).toBe('+7');
-        expect(ws2.getCell(filaComp + 4, 1).value).toBe('Variación:');
-        expect(ws2.getCell(filaComp + 4, 2).value).toBe('+20.6%');
+        expect(ws2.getCell(filaComp + 2, 1).value).toBe('Temporada 2026-2027');
+        expect(ws2.getCell(filaComp + 2, 2).value).toBe(41);
+        expect(ws2.getCell(filaComp + 3, 1).value).toBe('Temporada 2025-2026');
+        expect(ws2.getCell(filaComp + 3, 2).value).toBe(34);   // medición exactamente en la fecha equivalente
+        expect(ws2.getCell(filaComp + 4, 1).value).toBe('Diferencia');
+        expect(ws2.getCell(filaComp + 4, 2).value).toBe(7);
+        expect(ws2.getCell(filaComp + 4, 2).numFmt).toBe('+#,##0;-#,##0;0');
+        expect(ws2.getCell(filaComp + 5, 1).value).toBe('Variación');
+        expect(ws2.getCell(filaComp + 5, 2).value).toBeCloseTo(0.206, 10);   // +20,6 % (1 decimal)
+        expect(ws2.getCell(filaComp + 5, 2).numFmt).toBe('+0.0 %;-0.0 %;0.0 %');
+        // Fecha efectiva de cada medición (celda de fecha dd/mm/yyyy; ExcelJS la relee como Date UTC)
+        const iso = v => (v instanceof Date ? v.toISOString().slice(0, 10) : v);
+        expect(iso(ws2.getCell(filaComp + 2, 3).value)).toBe(HOY);
+        expect(iso(ws2.getCell(filaComp + 3, 3).value)).toBe(FECHA_OBJETIVO_HIST);
+        // Se escribe 'dd\/mm\/yyyy' (barra literal); el lector de ExcelJS la devuelve sin la barra invertida.
+        expect(ws2.getCell(filaComp + 2, 3).numFmt).toMatch(/^dd\\?\/mm\\?\/yyyy$/);
+        expect(ws2.getCell(filaComp + 6, 1).value).toContain(`Medición actual: ${fmtFecha(HOY)}.`);
 
-        // Corrección posterior (a pedido del usuario): en Reporte Fin de Semana esta hoja
-        // ya NO lleva la tabla completa de colleras (eso queda exclusivo de /export-directorio).
+        // En Reporte Fin de Semana esta hoja NO lleva la tabla completa de colleras (exclusiva de /export-directorio).
         expect(buscarFilaConValor(ws2, 1, 'CABALLO 1')).toBe(-1);
     });
 
@@ -168,7 +177,8 @@ describe('FASE 2.6 — bloque comparativo numérico', () => {
         expect(res.statusCode).toBe(200);
         expect(ws.getImages().length).toBe(0);
         const texto = textoCompletoHoja(ws);
-        expect(texto).toContain('Temporada actual (—):');
+        expect(texto).toContain('Temporada —');
+        expect(texto).toContain('Calendario pendiente de confirmación');
         expect(buscarFilaConValor(ws, 1, 'CABALLO 1')).toBe(-1);
     });
 

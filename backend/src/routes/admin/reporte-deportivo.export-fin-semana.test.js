@@ -1,7 +1,7 @@
 // Reporte Fin de Semana: GET /export-fin-semana genera UN XLSX con
-// EXACTAMENTE 3 hojas, en este orden: "Reporte Fin de Semana" (12 columnas,
-// A:L), "Detalle" (27 columnas, A:AA, idénticas a las de /export-detalle) y
-// "Colleras completas" (sin cambios). Workbook ExcelJS REAL escrito y
+// EXACTAMENTE 4 hojas, en este orden: "Reporte Fin de Semana" (14 columnas,
+// A:N), "Detalle" (27 columnas, A:AA, idénticas a las de /export-detalle),
+// "Colleras completas" y "Gráficos de temporada". Workbook ExcelJS REAL escrito y
 // releído (mismo patrón que reporte-deportivo.export-directorio.test.js).
 // Solo fixtures, sin datos reales.
 const { Writable } = require('stream');
@@ -166,11 +166,11 @@ function buscarFilaConValor(ws, col, valor, maxFila = 80) {
 }
 
 describe('GET /export-fin-semana', () => {
-    test('PRUEBA 1/14: el XLSX contiene exactamente 3 hojas, en orden "Reporte Fin de Semana", "Detalle", "Colleras completas"', async () => {
+    test('PRUEBA 1/14: el XLSX contiene exactamente 4 hojas, en orden "Reporte Fin de Semana", "Detalle", "Colleras completas", "Gráficos de temporada"', async () => {
         const { res, wb } = await cargarHoja1('/export-fin-semana', 'Reporte Fin de Semana');
         expect(res.statusCode).toBe(200);
         const nombres = wb.worksheets.map(ws => ws.name);
-        expect(nombres).toEqual(['Reporte Fin de Semana', 'Detalle', 'Colleras completas']);
+        expect(nombres).toEqual(['Reporte Fin de Semana', 'Detalle', 'Colleras completas', 'Gráficos de temporada']);
     });
 
     test('PRUEBA 2/3: HOJA 1 tiene exactamente 14 columnas A:N, en el orden exacto pedido; sin Rodeo ID oculta', async () => {
@@ -390,7 +390,7 @@ describe('GET /export-fin-semana', () => {
         expect(wsDetalle.getRow(2).getCell(18).value).not.toBe(COMENTARIO_SAN_CARLOS);
     });
 
-    test('PRUEBA 12 (corrección posterior): Hoja "Colleras completas" presente solo con resumen superior + comparativa en texto — SIN la tabla completa de colleras', async () => {
+    test('PRUEBA 12: Hoja "Colleras completas" con resumen (Total/Norte/Centro/Sur, SIN Centro Norte ni Centro Sur) + comparativa — SIN la tabla completa de colleras', async () => {
         const { wb } = await cargarHoja1('/export-fin-semana', 'Reporte Fin de Semana');
         const ws2 = wb.getWorksheet('Colleras completas');
         expect(ws2).toBeDefined();
@@ -399,17 +399,16 @@ describe('GET /export-fin-semana', () => {
         const texto = [];
         ws2.eachRow(row => row.eachCell({ includeEmpty: false }, cell => { if (typeof cell.value === 'string') texto.push(cell.value); }));
         const textoCompleto = texto.join(' | ');
-        expect(textoCompleto).toContain('Total colleras completas:');
-        expect(textoCompleto).toContain('Total zona norte:');
-        expect(textoCompleto).toContain('Total zona centro:');
-        expect(textoCompleto).toContain('Total zona sur:');
-        expect(textoCompleto).toContain('Colleras centro norte:');
-        expect(textoCompleto).toContain('Colleras centro sur:');
-        expect(textoCompleto).toMatch(/COMPARATIVA COLLERAS COMPLETAS AL/);
-        expect(textoCompleto).toMatch(/Temporada actual/);
-        expect(textoCompleto).toMatch(/Temporada anterior/);
-        expect(textoCompleto).toContain('Diferencia:');
-        expect(textoCompleto).toContain('Variación:');
+        expect(textoCompleto).toContain('Total colleras completas');
+        expect(textoCompleto).toContain('Zona Norte');
+        expect(textoCompleto).toContain('Zona Centro');
+        expect(textoCompleto).toContain('Zona Sur');
+        expect(textoCompleto).not.toMatch(/centro norte/i);
+        expect(textoCompleto).not.toMatch(/centro sur/i);
+        expect(textoCompleto).toContain('Información provisional al momento de la consulta.');
+        expect(textoCompleto).toMatch(/COMPARATIVA ENTRE TEMPORADAS/);
+        expect(textoCompleto).toContain('Diferencia');
+        expect(textoCompleto).toContain('Variación');
 
         // Sin tabla de detalle: ningún encabezado ni fila individual de colleras.
         for (const header of ['CABALLO 1', 'CABALLO 2', 'SEXO (CRIADERO)', 'PTJ', 'JINETES', 'ZONA CLASIF.']) {
@@ -490,6 +489,6 @@ describe('GET /export-fin-semana', () => {
         const res = await llamar('/export-fin-semana');
         const wb = new ExcelJS.Workbook();
         await expect(wb.xlsx.load(res.getBuffer())).resolves.not.toThrow();
-        expect(wb.worksheets.length).toBe(3);
+        expect(wb.worksheets.length).toBe(4);
     });
 });

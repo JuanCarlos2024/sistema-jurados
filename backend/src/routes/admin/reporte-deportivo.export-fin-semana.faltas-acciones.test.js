@@ -322,9 +322,9 @@ describe('Otros exportes y hojas sin cambios', () => {
         expect(filaDetalleDe(ws, 'LOS ÁNGELES').getCell(23).value).toBe('Juan Pérez: Jinete golpea al novillo con puerta. | María Muñoz: Segunda falta.');
     });
 
-    test('CASO 14: hojas "Detalle" y "Colleras completas" del Reporte Fin de Semana siguen generándose igual', async () => {
+    test('CASO 14: hojas "Detalle" y "Colleras completas" del Reporte Fin de Semana siguen generándose (más la hoja 4 de gráficos)', async () => {
         const wb = await libro();
-        expect(wb.worksheets.map(w => w.name)).toEqual(['Reporte Fin de Semana', 'Detalle', 'Colleras completas']);
+        expect(wb.worksheets.map(w => w.name)).toEqual(['Reporte Fin de Semana', 'Detalle', 'Colleras completas', 'Gráficos de temporada']);
         const det = wb.getWorksheet('Detalle');
         expect(det.getRow(1).values.slice(1)).toEqual(HEADERS_DETALLE);
         expect(filaDetalleDe(det, 'LOS ÁNGELES').getCell(23).value).toBe('Jinete golpea al novillo con puerta.');

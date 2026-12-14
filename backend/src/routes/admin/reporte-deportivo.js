@@ -3,7 +3,12 @@ const router = express.Router();
 const supabase = require('../../config/supabase');
 const ExcelJS = require('exceljs');
 const { obtenerCollerasCompletas } = require('../../services/colleras-completas');
-const { cargarComparativaColleras } = require('../../services/informeGestion/collerasComparativa');
+const { hoyChile } = require('../../services/informeGestion/fechasEquivalentes');
+const { resolverPeriodoDeportivo } = require('../../services/reporteFinSemana/periodoDeportivo');
+const { cargarDatosTemporada, construirDatosTemporada } = require('../../services/reporteFinSemana/datosTemporada');
+const { calcularFechasPendientes } = require('../../services/reporteFinSemana/fechasPendientes');
+const { escribirHojaColleras, escribirHojaGraficos, HOJA_GRAFICOS } = require('../../services/reporteFinSemana/hojasTemporada');
+const { inyectarGraficos } = require('../../services/reporteFinSemana/graficosOoxml');
 const { seleccionarPorLotes, seleccionarPaginado } = require('../../services/consultaPorLotes');
 // Release 5 (rendimiento): lotes en paralelo (resultado en el mismo orden; mismas garantías).
 const CONCURRENCIA_LOTES = 4;
@@ -1247,9 +1252,12 @@ router.get('/export-directorio', async (req, res) => {
     }
 });
 
-// ── Reporte Fin de Semana — 3 hojas fijas: "Reporte Fin de Semana" (14
+// ── Reporte Fin de Semana — 4 hojas fijas: "Reporte Fin de Semana" (14
 // columnas, A:N), "Detalle" (27 columnas, A:AA, idénticas a las de
-// /export-detalle) y "Colleras completas". Usa obtenerDatos() (mismos
+// /export-detalle), "Colleras completas" (resumen oficial, comparativa,
+// fechas pendientes, Clasificatorios/Nacional) y "Gráficos de temporada"
+// (resumen ejecutivo + 3 gráficos nativos de Excel; ver
+// services/reporteFinSemana/). Usa obtenerDatos() (mismos
 // filtros que el resto de este archivo) para la Hoja 1 y como base de la
 // Hoja 2. Endpoint independiente: /export, /export-detalle y
 // /export-directorio NO se modifican — toda la lógica de Hoja 1/Hoja 2 se
@@ -1290,11 +1298,25 @@ router.get('/export-fin-semana', async (req, res) => {
             });
         }
 
+        // Período deportivo y cortes (America/Santiago): el acumulado de
+        // rodeos corta al cierre del fin de semana informado, no el día de la
+        // descarga. Ver services/reporteFinSemana/periodoDeportivo.js.
+        const ahora = new Date();
+        const hoy = hoyChile(ahora);
+        const periodo = resolverPeriodoDeportivo({ fecha_desde: req.query.fecha_desde, fecha_hasta: req.query.fecha_hasta, hoy });
+
         const { data: filas } = await obtenerDatos(req.query, false);
+
+        // Datos de temporada (hojas 3 y 4): una sola lectura por fuente y el
+        // MISMO objeto `colleras` (una sola consulta a la fuente externa) para
+        // título, resumen, comparativa y gráficos. Solo lectura.
+        const datosCargados = await cargarDatosTemporada({ corte: periodo.corte });
+        const datosTemporada = construirDatosTemporada({ datos: datosCargados, colleras, periodo, ahora });
+        const fechasPendientes = calcularFechasPendientes({ temporada: datosTemporada.T ? datosTemporada.T.nombre : null, hoy });
 
         const wb = new ExcelJS.Workbook();
         wb.creator = 'Sistema Jurados - Rodeo Chileno';
-        wb.created = new Date();
+        wb.created = ahora;
 
         const ws1 = wb.addWorksheet('Reporte Fin de Semana');
         ws1.columns = [
@@ -1579,97 +1601,31 @@ router.get('/export-fin-semana', async (req, res) => {
             });
         }
 
-        // ── Hoja 3: Colleras completas (réplica exacta de /export-directorio) ──
-        const ws2 = wb.addWorksheet('Colleras completas');
-        ws2.columns = [
-            { width: 24 }, { width: 24 }, { width: 16 }, { width: 7 }, { width: 6 }, { width: 6 },
-            { width: 40 }, { width: 12 }, { width: 22 }, { width: 16 }
-        ];
+        // ── Hoja 3: Colleras completas — resumen oficial (Total, Norte, Centro,
+        // Sur; sin Centro Norte/Centro Sur ni listado individual), comparativa
+        // entre temporadas, fechas pendientes de la temporada regular y
+        // calendario de Clasificatorios / Campeonato Nacional. Sin imágenes.
+        // /export-directorio conserva su propia hoja sin cambios.
+        const wsColleras = wb.addWorksheet('Colleras completas');
+        escribirHojaColleras(wsColleras, { datos: datosTemporada, fechasPendientes, ahora });
 
-        const totalReal = colleras.filas.length;
-        const fechaHoy = fmtFecha(new Date().toISOString());
-        ws2.mergeCells(1, 1, 1, 10);
-        const tituloCell = ws2.getCell(1, 1);
-        tituloCell.value = `${totalReal} COLLERAS COMPLETAS AL ${fechaHoy}`;
-        tituloCell.font = { bold: true, size: 14, color: { argb: 'FF1e3a5f' } };
-        tituloCell.alignment = { horizontal: 'center', vertical: 'middle' };
-        ws2.getRow(1).height = 26;
+        // ── Hoja 4: Gráficos de temporada — resumen ejecutivo + 3 gráficos
+        // nativos de Excel vinculados a sus tablas de datos (debajo).
+        const wsGraficos = wb.addWorksheet(HOJA_GRAFICOS);
+        const graficos = escribirHojaGraficos(wsGraficos, { datos: datosTemporada, ahora });
 
-        let r = 3;
-        const addResumenRow = (pares) => {
-            let col = 1;
-            for (const [label, val] of pares) {
-                const cLabel = ws2.getCell(r, col);
-                cLabel.value = label;
-                cLabel.font = { bold: true };
-                const cVal = ws2.getCell(r, col + 1);
-                cVal.value = (val !== null && val !== undefined) ? val : '—';
-                col += 2;
-            }
-            r++;
-        };
-        addResumenRow([['Total colleras completas:', colleras.resumen.totalCompletas]]);
-        addResumenRow([['Total zona norte:', colleras.resumen.zonaNorte], ['Colleras centro norte:', colleras.resumen.centroNorte]]);
-        addResumenRow([['Total zona centro:', colleras.resumen.zonaCentro], ['Colleras centro sur:', colleras.resumen.centroSur]]);
-        addResumenRow([['Total zona sur:', colleras.resumen.zonaSur]]);
-        r++;
+        // Libro completo en memoria ANTES de responder: si algo falla, no se
+        // envía ningún archivo (ni parcial).
+        const base = await wb.xlsx.writeBuffer();
+        const archivo = await inyectarGraficos(Buffer.from(base), { hoja: HOJA_GRAFICOS, graficos });
 
-        // ── Comparativa "Colleras completas": temporada actual vs anterior, a fecha equivalente ──
-        // Reutiliza el MISMO dato `colleras` ya obtenido arriba (sin re-scrapear la fuente externa) +
-        // historico_colleras_medicion / colleras_completas_snapshots (misma fuente que el Informe de
-        // Gestión). Ver services/informeGestion/collerasComparativa.js. Va ANTES de la tabla detalle,
-        // que solo queda desplazada hacia abajo (sin cambios en su contenido ni columnas).
-        const comparativa = await cargarComparativaColleras({ colleras });
-        const fechaComparativaTxt = fmtFecha(comparativa.fecha_dato) || fechaHoy;
-        ws2.mergeCells(r, 1, r, 6);
-        const tituloComp = ws2.getCell(r, 1);
-        tituloComp.value = `COMPARATIVA COLLERAS COMPLETAS AL ${fechaComparativaTxt}`;
-        tituloComp.font = { bold: true, size: 12, color: { argb: 'FF1e3a5f' } };
-        r++;
-
-        const filaEtiquetaValor = (etiqueta, valor) => {
-            ws2.getCell(r, 1).value = etiqueta;
-            ws2.getCell(r, 1).font = { bold: true };
-            ws2.getCell(r, 2).value = (valor === null || valor === undefined) ? '—' : valor;
-            r++;
-        };
-        filaEtiquetaValor(`Temporada actual (${comparativa.temporada_actual || '—'}):`, comparativa.resumen.actual);
-        filaEtiquetaValor(
-            `Temporada anterior (${comparativa.temporada_anterior || '—'}, fecha equivalente):`,
-            comparativa.disponible ? comparativa.resumen.historico : 'Sin dato histórico comparable'
-        );
-        filaEtiquetaValor('Diferencia:', comparativa.disponible
-            ? (comparativa.resumen.diferencia > 0 ? `+${comparativa.resumen.diferencia}` : String(comparativa.resumen.diferencia))
-            : '—');
-        filaEtiquetaValor('Variación:', (comparativa.disponible && comparativa.resumen.variacion_pct !== null)
-            ? `${comparativa.resumen.variacion_pct > 0 ? '+' : ''}${comparativa.resumen.variacion_pct}%`
-            : '—');
-        r++;
-
-        // Corrección posterior (a pedido del usuario): esta hoja NUNCA debe
-        // llevar gráficos — a diferencia de /export-directorio (que SÍ inserta
-        // el PNG de comparativa vía generarGraficoComparativoColleras, sin
-        // cambios ahí), esta réplica para Reporte Fin de Semana se queda
-        // deliberadamente sin llamar a esa función ni a wb.addImage/
-        // ws2.addImage. La información comparativa en texto (Temporada
-        // actual/anterior/Diferencia/Variación, ya escrita arriba) se
-        // conserva íntegra — solo se omite el gráfico.
-        //
-        // Corrección posterior (a pedido del usuario): esta hoja, SOLO en
-        // Reporte Fin de Semana, se queda exclusivamente con el resumen
-        // superior + la comparativa en texto — se quita la tabla completa de
-        // colleras (encabezados CABALLO 1/CABALLO 2/SEXO (CRIADERO)/PTJ/R/C/
-        // JINETES/ZONA/ASOCIACIÓN/ZONA CLASIF. y cada fila individual).
-        // /export-directorio conserva esa tabla sin cambios (código propio,
-        // no tocado).
-
-        const fecha = new Date().toISOString().slice(0, 10);
+        const fecha = hoy;
         res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
         res.setHeader('Content-Disposition', `attachment; filename="reporte_fin_semana_${fecha}.xlsx"`);
-        await wb.xlsx.write(res);
-        res.end();
+        res.setHeader('Content-Length', archivo.length);
+        res.end(archivo);
     } catch (e) {
-        if (!res.headersSent) res.status(500).json({ error: mensajeExport('el Reporte Fin de Semana', e) });
+        if (!res.headersSent) res.status(e.status === 400 ? 400 : 500).json({ error: mensajeExport('el Reporte Fin de Semana', e) });
     }
 });
 
